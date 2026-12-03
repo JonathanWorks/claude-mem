@@ -11,6 +11,12 @@ export interface ConversationMessage {
    * HTTP providers send its instructions as the system message (#3868).
    */
   framing?: boolean;
+  /**
+   * Set with `framing` on a stateless observer request's system block
+   * (CLAUDE_MEM_OBSERVER_STATELESS). `content` goes out verbatim as the
+   * system message and is never split into instructions and a user request.
+   */
+  systemOnly?: boolean;
 }
 
 export interface ActiveSession {
@@ -209,6 +215,12 @@ export interface ActiveSession {
    * gets a new one. OpenRouter-family requests send it as `trace.trace_id`.
    */
   observerGenerationId?: string;
+  /**
+   * CLAUDE_MEM_OBSERVER_STATELESS as read when the current HTTP-provider
+   * generation started. Latched so a setting flipped mid-generation cannot mix
+   * stateful history with stateless resets.
+   */
+  observerStateless?: boolean;
   /**
    * The finish reason an HTTP provider reported for the reply about to be
    * processed ('length' / 'MAX_TOKENS' = cut off at the output-token cap).

@@ -3144,6 +3144,30 @@ export class SessionStore {
     return stmt.all(...params) as SessionObservationRow[];
   }
 
+  /**
+   * The newest `limit` notes (title and subtitle) stored under this session's
+   * own memory session id, oldest first. Another session of the same project
+   * never contributes; blank titles carry nothing to show and are skipped.
+   *
+   * With dedup on, a note this session produced can be merged into another
+   * session's row and nothing is stored under this session's id, so it is not
+   * listed here. The schema links one observation per batch at most
+   * (tool_uses.observation_id), which cannot recover them reliably.
+   */
+  getRecentObservationNotes(sessionDbId: number, limit: number): Array<{ title: string; subtitle: string | null }> {
+    // SQLite reads a negative LIMIT as no limit at all.
+    if (limit <= 0) return [];
+    const rows = this.db.prepare(`
+      SELECT o.title AS title, o.subtitle AS subtitle
+      FROM observations o
+      JOIN sdk_sessions s ON s.memory_session_id = o.memory_session_id
+      WHERE s.id = ? AND TRIM(COALESCE(o.title, '')) != ''
+      ORDER BY o.id DESC
+      LIMIT ?
+    `).all(sessionDbId, limit) as Array<{ title: string; subtitle: string | null }>;
+    return rows.reverse();
+  }
+
   getObservationById(id: number, platformSource?: string): ObservationRecord | null {
     if (!platformSource) {
       const stmt = this.db.prepare(`
