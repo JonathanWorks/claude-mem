@@ -14,6 +14,13 @@ import {
   buildSummaryPrompt,
   buildContinuationPrompt,
   splitFramingPrompt,
+  buildStatelessSystemPrompt,
+  buildStatelessObservationRequest,
+  buildStatelessSummaryRequest,
+  STATELESS_RECENT_NOTE_TITLES,
+  STATELESS_SUMMARY_NOTES,
+  type StatelessNote,
+  type StatelessObserverRequest,
 } from '../../sdk/prompts.js';
 import type { ActiveSession, ConversationMessage, PendingMessageWithId } from '../worker-types.js';
 import { ModeManager } from '../domain/ModeManager.js';
@@ -29,7 +36,7 @@ import {
   windowAwareConversationMaxChars,
 } from '../../shared/observer-recycle.js';
 import { resolveContextWindowTokens, observationFieldMaxChars, resolveObserverMaxOutputTokens } from './context-window.js';
-import { recycleObserverConversation, loadSessionStartContext, openObserverGeneration, observesBarePrompts } from './session/recycle-conversation.js';
+import { recycleObserverConversation, loadSessionStartContext, openObserverGeneration, observesBarePrompts, observerStatelessEnabled } from './session/recycle-conversation.js';
 import { optimizeObservationFields, buildFieldCompressionPrompt, type CompressedField } from './field-optimizer.js';
 import { resolveFieldOptimizeTimeoutMs } from './retry.js';
 import { buildTelegramWrapupPrompt, type TelegramWrapupFormatterInput } from '../integrations/TelegramWrapupNotifier.js';
@@ -273,6 +280,11 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     if (!first?.framing) {
       return { system: null, turns: history };
     }
+    // A stateless request's system block is sent verbatim; its user turn
+    // follows as written, with no request block to split out of it.
+    if (first.systemOnly) {
+      return { system: first.content, turns: history.slice(1) };
+    }
     const { instructions, userRequest } = splitFramingPrompt(first.content);
     return {
       system: instructions,
@@ -383,26 +395,42 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     session.observerContextWindowTokens = await this.resolveContextWindow(config);
 
     const mode = ModeManager.getInstance().getActiveMode();
-    // Seed the generation with what this session already observed, so a
-    // conversation that starts partway through (a recycle, or a resume after a
-    // quota pause) continues from the memory rather than from nothing (#3800).
-    const priorContext = await loadSessionStartContext(session);
-    // Prompt 0 means no user_prompts row exists for this session (a
-    // transcript-ingested turn with no anchor). Treat it, like the genuine
-    // first prompt, as an init rather than an empty continuation the model
-    // rejects as prose (#3653).
-    const initPrompt = session.lastPromptNumber <= 1
-      ? buildInitPrompt(session.project, session.contentSessionId, session.userPrompt, mode, priorContext)
-      : buildContinuationPrompt(session.userPrompt, session.lastPromptNumber, session.contentSessionId, mode, priorContext);
+    // Latched for the generation: a setting flipped mid-generation must not mix
+    // stateful history with stateless resets.
+    session.observerStateless = observerStatelessEnabled();
+    if (session.observerStateless) {
+      if (SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_DEDUP_ENABLED === 'true') {
+        logger.warn('SDK', `${this.providerName} stateless observer with dedup enabled: the carried note titles and the summary's notes omit notes that dedup merged into other sessions`, {
+          sessionId: session.sessionDbId,
+        });
+      }
+      // No session-start context and no init prompt: each request carries what
+      // it needs (statelessHistory). The system block is the only thing a
+      // restart has to restore.
+      openObserverGeneration(session, buildStatelessSystemPrompt(mode), true);
+    } else {
+      // Seed the generation with what this session already observed, so a
+      // conversation that starts partway through (a recycle, or a resume after a
+      // quota pause) continues from the memory rather than from nothing (#3800).
+      const priorContext = await loadSessionStartContext(session);
+      // Prompt 0 means no user_prompts row exists for this session (a
+      // transcript-ingested turn with no anchor). Treat it, like the genuine
+      // first prompt, as an init rather than an empty continuation the model
+      // rejects as prose (#3653).
+      const initPrompt = session.lastPromptNumber <= 1
+        ? buildInitPrompt(session.project, session.contentSessionId, session.userPrompt, mode, priorContext)
+        : buildContinuationPrompt(session.userPrompt, session.lastPromptNumber, session.contentSessionId, mode, priorContext);
 
-    // Every request re-sends the history, so a restart must not carry the
-    // previous attempt's turns into the new generation.
-    openObserverGeneration(session, initPrompt);
+      // Every request re-sends the history, so a restart must not carry the
+      // previous attempt's turns into the new generation.
+      openObserverGeneration(session, initPrompt);
+    }
 
     // By default the init prompt is not a request of its own: it stays the
     // generation's opening user turn, and the first observation or summary
     // request carries it (consecutive user turns merge on the wire).
-    if (observesBarePrompts()) {
+    // A stateless generation has no init prompt, and an init request has no batch.
+    if (!session.observerStateless && observesBarePrompts()) {
       try {
         session.lastPromptSentAt = Date.now();
         session.lastGeneratorSource = 'init';
@@ -464,7 +492,7 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
       const originalTimestamp = session.earliestPendingTimestamp;
 
       if (message.type === 'observation') {
-        await this.processObservationMessage(session, message, worker, config, originalTimestamp, lastCwd);
+        await this.processObservationMessage(session, message, worker, config, originalTimestamp, lastCwd, mode);
       } else if (message.type === 'summarize') {
         await this.processSummaryMessage(session, message, worker, config, mode, originalTimestamp, lastCwd);
       }
@@ -517,7 +545,8 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     worker: WorkerRef | undefined,
     config: TConfig,
     originalTimestamp: number | null,
-    lastCwd: string | undefined
+    lastCwd: string | undefined,
+    mode: ModeConfig,
   ): Promise<void> {
     if (!session.memorySessionId) {
       throw new Error('Cannot process observations: memorySessionId not yet captured. This session may need to be reinitialized.');
@@ -525,8 +554,9 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
 
     // Retire a full generation BEFORE sending, so the request that would cross
     // the ceiling is never paid for. The batch is preserved and drained by the
-    // fresh generation the next ingest starts (#3800).
-    if (shouldRecycleConversation(session.conversationHistory, this.conversationMaxChars(session), session.lastContextTokens)) {
+    // fresh generation the next ingest starts (#3800). A stateless request
+    // carries no history, so there is nothing to retire.
+    if (!session.observerStateless && shouldRecycleConversation(session.conversationHistory, this.conversationMaxChars(session), session.lastContextTokens)) {
       await recycleObserverConversation(
         session,
         this.sessionManager,
@@ -572,7 +602,16 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
 
     const turnPrompt = this.observationTurnPrompt(session, message, obsPrompt);
     if (this.rejectAbortedObservation) session.abortController.signal.throwIfAborted();
-    session.conversationHistory.push({ role: 'user', content: turnPrompt });
+    if (session.observerStateless) {
+      session.conversationHistory = this.statelessHistory(buildStatelessObservationRequest({
+        mode,
+        userPrompt: session.userPrompt ?? '',
+        recentNoteTitles: this.recentNotes(session, STATELESS_RECENT_NOTE_TITLES).map(note => note.title),
+        batch: turnPrompt,
+      }));
+    } else {
+      session.conversationHistory.push({ role: 'user', content: turnPrompt });
+    }
 
     // Keep completed turns unchanged within this bounded generation so every
     // request preserves the provider's cached prefix. Retire the generation
@@ -621,19 +660,28 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     if (!session.memorySessionId) {
       throw new Error('Cannot process summary: memorySessionId not yet captured. This session may need to be reinitialized.');
     }
-    const summaryPrompt = buildSummaryPrompt({
-      id: session.sessionDbId,
-      memory_session_id: session.memorySessionId,
-      project: session.project,
-      user_prompt: session.userPrompt,
-      last_assistant_message: message.last_assistant_message || ''
-    }, mode);
     const responseContext = {
       ...snapshotResponseContext(session),
       promptNumber: message.prompt_number ?? session.lastPromptNumber,
     };
 
-    session.conversationHistory.push({ role: 'user', content: summaryPrompt });
+    if (session.observerStateless) {
+      session.conversationHistory = this.statelessHistory(buildStatelessSummaryRequest({
+        mode,
+        userPrompt: session.userPrompt ?? '',
+        notes: this.recentNotes(session, STATELESS_SUMMARY_NOTES),
+        lastAssistantMessage: message.last_assistant_message || '',
+        sessionDbId: session.sessionDbId,
+      }));
+    } else {
+      session.conversationHistory.push({ role: 'user', content: buildSummaryPrompt({
+        id: session.sessionDbId,
+        memory_session_id: session.memorySessionId,
+        project: session.project,
+        user_prompt: session.userPrompt,
+        last_assistant_message: message.last_assistant_message || ''
+      }, mode) });
+    }
 
     session.lastPromptSentAt = Date.now();
     session.lastGeneratorSource = 'summarize';
@@ -663,6 +711,30 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
       logger.warn('SDK', `Empty ${this.providerName} summary response, leaving queue intact`, {
         sessionId: session.sessionDbId
       });
+    }
+  }
+
+  /** A stateless request's whole history: its system block, then its one user turn. */
+  private statelessHistory(request: StatelessObserverRequest): ConversationMessage[] {
+    return [
+      { role: 'user', content: request.system, framing: true, systemOnly: true },
+      { role: 'user', content: request.user },
+    ];
+  }
+
+  /**
+   * This session's newest stored notes, for a stateless request. The notes
+   * are context, not input: a store failure sends the request without them
+   * rather than failing the batch.
+   */
+  private recentNotes(session: ActiveSession, limit: number): StatelessNote[] {
+    try {
+      return this.dbManager.getSessionStore().getRecentObservationNotes(session.sessionDbId, limit);
+    } catch (error: unknown) {
+      logger.warn('SDK', `${this.providerName} could not read recent notes for a stateless request; sending without them`, {
+        sessionId: session.sessionDbId,
+      }, error instanceof Error ? error : new Error(String(error)));
+      return [];
     }
   }
 

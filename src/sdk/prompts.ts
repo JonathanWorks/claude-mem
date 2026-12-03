@@ -631,3 +631,109 @@ export function splitFramingPrompt(prompt: string): { instructions: string; user
     userRequest: match[0],
   };
 }
+
+/** Longest user request a stateless request carries; the rest is cut with a marker. */
+export const STATELESS_USER_REQUEST_MAX_CHARS = 1_000;
+/** Titles of this session's newest notes carried into each stateless observation request. */
+export const STATELESS_RECENT_NOTE_TITLES = 10;
+/** Notes (title and subtitle) a stateless summary request is built from. */
+export const STATELESS_SUMMARY_NOTES = 20;
+/** Longest last assistant message a stateless summary request carries. */
+export const STATELESS_LAST_ASSISTANT_MAX_CHARS = 4_000;
+
+/**
+ * Closes the stateless system block. Fixed text: the block must stay
+ * byte-identical across sessions, hosts and requests so a provider prompt
+ * cache holds one entry for all of them.
+ */
+const STATELESS_NOTE = `Every request is independent: there are no earlier turns. Titles in a <recorded_notes> block are already recorded for this work; do not record them again. A <session_notes> block lists what was recorded for the work so far. A trailing "[clamped: N more chars]" means the text was cut for length.`;
+
+export interface StatelessObserverRequest {
+  system: string;
+  user: string;
+}
+
+export interface StatelessNote {
+  title: string;
+  subtitle?: string | null;
+}
+
+/**
+ * Keep the first `maxChars` of `text` and say how much was cut. The marker
+ * sits outside the cap, so a request is at most `maxChars` plus the marker.
+ * Text of `maxChars` or fewer is returned unchanged.
+ */
+export function clampStatelessText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const { head } = retainTextHeadTail(text, maxChars, 0);
+  return `${head}\n[clamped: ${text.length - head.length} more chars]`;
+}
+
+/** The fixed system block of a stateless request: the mode's instructions and a note on independence. */
+export function buildStatelessSystemPrompt(mode: ModeConfig): string {
+  return `${observerInstructions(mode)}\n\n${STATELESS_NOTE}`;
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function statelessRequestBlock(userPrompt: string): string {
+  return `<observed_from_primary_session>
+  <user_request>${clampStatelessText(userPrompt, STATELESS_USER_REQUEST_MAX_CHARS)}</user_request>
+</observed_from_primary_session>`;
+}
+
+/**
+ * One observation request that needs no earlier turn: the clamped user
+ * request, the titles of this session's newest notes (oldest first; only the
+ * last STATELESS_RECENT_NOTE_TITLES are kept) and the rendered batch. Pure:
+ * no clock, mode registry or settings.
+ */
+export function buildStatelessObservationRequest(input: {
+  mode: ModeConfig;
+  userPrompt: string;
+  recentNoteTitles: string[];
+  batch: string;
+}): StatelessObserverRequest {
+  const titles = input.recentNoteTitles.map(oneLine).filter(Boolean).slice(-STATELESS_RECENT_NOTE_TITLES);
+  const recorded = titles.length > 0
+    ? `\n\n<recorded_notes>\n${titles.map(title => `- ${title}`).join('\n')}\n</recorded_notes>`
+    : '';
+  return {
+    system: buildStatelessSystemPrompt(input.mode),
+    user: `${statelessRequestBlock(input.userPrompt)}${recorded}\n\n${input.batch}`,
+  };
+}
+
+/**
+ * One summary request built from the session's stored notes (the newest
+ * STATELESS_SUMMARY_NOTES, oldest first) and the clamped last assistant
+ * message, in place of the conversation a stateful summary turn rides on.
+ */
+export function buildStatelessSummaryRequest(input: {
+  mode: ModeConfig;
+  userPrompt: string;
+  notes: StatelessNote[];
+  lastAssistantMessage: string;
+  /** Names the session in the missing-message log line only. */
+  sessionDbId?: number;
+}): StatelessObserverRequest {
+  const lines = input.notes
+    .map(note => ({ title: oneLine(note.title), subtitle: oneLine(note.subtitle ?? '') }))
+    .filter(note => note.title)
+    .slice(-STATELESS_SUMMARY_NOTES)
+    .map(note => (note.subtitle ? `- ${note.title} - ${note.subtitle}` : `- ${note.title}`));
+  const notes = lines.length > 0 ? `\n\n<session_notes>\n${lines.join('\n')}\n</session_notes>` : '';
+  const summary = buildSummaryPrompt({
+    id: input.sessionDbId ?? 0,
+    memory_session_id: null,
+    project: '',
+    user_prompt: input.userPrompt,
+    last_assistant_message: clampStatelessText(input.lastAssistantMessage, STATELESS_LAST_ASSISTANT_MAX_CHARS),
+  }, input.mode);
+  return {
+    system: buildStatelessSystemPrompt(input.mode),
+    user: `${statelessRequestBlock(input.userPrompt)}${notes}\n\n${summary}`,
+  };
+}

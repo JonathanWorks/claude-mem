@@ -86,11 +86,19 @@ export async function loadSessionStartContext(
  * without bound. The init prompt already carries the session-start context, so
  * continuity rides on memory here exactly as it does after a recycle.
  */
-export function openObserverGeneration(session: ActiveSession, initPrompt: string): void {
+export function openObserverGeneration(
+  session: ActiveSession,
+  initPrompt: string,
+  systemOnly: boolean = false,
+): void {
   const discardedMessages = session.conversationHistory.length;
   // Marked as the framing prompt: HTTP providers anchor it as the system
   // message on every request of the generation (#3868).
-  session.conversationHistory = [{ role: 'user', content: initPrompt, framing: true }];
+  session.conversationHistory = [
+    systemOnly
+      ? { role: 'user', content: initPrompt, framing: true, systemOnly: true }
+      : { role: 'user', content: initPrompt, framing: true },
+  ];
   // A new conversation gets a new id, the trace id every request of this
   // generation carries.
   session.observerGenerationId = randomUUID();
@@ -114,6 +122,16 @@ export function openObserverGeneration(session: ActiveSession, initPrompt: strin
  */
 export function observesBarePrompts(): boolean {
   return SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_OBSERVE_BARE_PROMPTS === 'true';
+}
+
+/**
+ * Whether HTTP-provider observer requests are stateless
+ * (CLAUDE_MEM_OBSERVER_STATELESS): each batch goes out as one independent
+ * request instead of a turn on the generation's growing history. Read once per
+ * generation by the provider, never per request.
+ */
+export function observerStatelessEnabled(): boolean {
+  return SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_OBSERVER_STATELESS === 'true';
 }
 
 /**
