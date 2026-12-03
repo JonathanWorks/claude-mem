@@ -21,7 +21,7 @@
  *    truncation, so an observation is degraded rather than lost.
  */
 
-import { OBS_PROMPT_FIELD_MAX_CHARS, stripImagePayloadsFromField } from '../../sdk/prompts.js';
+import { OBS_PROMPT_FIELD_MAX_CHARS, decodeObservationField, renderObservationField, stripImagePayloadsFromField } from '../../sdk/prompts.js';
 import { CHARS_PER_TOKEN_ESTIMATE } from '../context/types.js';
 import { logger } from '../../utils/logger.js';
 import { condenseInputMaxTokens, estimateCondenseTokens } from './context-window.js';
@@ -135,19 +135,32 @@ async function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: num
  *
  * Returns the original value untouched when it already fits or when the
  * compression pass does not produce something usable — in which case the
- * caller's existing truncation still applies.
+ * caller's existing truncation still applies. A null `compress` is a backend
+ * where a model call is not worth making (a local model): an oversized field
+ * is returned as it is, and the caller's head/tail cut with its elision marker
+ * is the whole treatment.
  */
 export async function optimizeField(
   value: unknown,
-  compress: FieldCompressor,
+  compress: FieldCompressor | null,
   context: { sessionDbId: number; field: string; toolName?: string },
   maxChars: number = OBS_PROMPT_FIELD_MAX_CHARS,
   timeoutMs: number | (() => number) = FIELD_OPTIMIZE_TIMEOUT_MS,
   contextWindowTokens?: number,
   maxOutputTokens?: number | (() => number | undefined),
 ): Promise<unknown> {
-  const raw = JSON.stringify(value, null, 2) ?? '';
+  const raw = renderObservationField(value);
   if (raw.length <= maxChars) {
+    return value;
+  }
+
+  if (compress === null) {
+    logger.debug('SDK', 'Oversized field on a local backend; leaving it to the deterministic cut', {
+      sessionId: context.sessionDbId,
+      field: context.field,
+      toolName: context.toolName,
+      originalChars: raw.length,
+    });
     return value;
   }
 
@@ -218,8 +231,8 @@ export async function optimizeField(
  */
 function compactEditOutput(fields: { toolInput: unknown; toolOutput: unknown }, maxChars: number): unknown {
   try {
-    const input: any = typeof fields.toolInput === 'string' ? JSON.parse(fields.toolInput) : fields.toolInput;
-    const output: any = typeof fields.toolOutput === 'string' ? JSON.parse(fields.toolOutput) : fields.toolOutput;
+    const input: any = decodeObservationField(fields.toolInput);
+    const output: any = decodeObservationField(fields.toolOutput);
     if (!input || !output || Array.isArray(output) || output.userModified !== false
         || typeof input.file_path !== 'string' || !input.file_path
         || typeof input.old_string !== 'string' || !input.old_string || typeof input.new_string !== 'string'
@@ -232,7 +245,7 @@ function compactEditOutput(fields: { toolInput: unknown; toolOutput: unknown }, 
         || (input.replace_all !== undefined && typeof input.replace_all !== 'boolean')
         || (output.replaceAll !== undefined && output.replaceAll !== (input.replace_all ?? false))
         || !Array.isArray(output.structuredPatch) || !output.structuredPatch.length) return fields.toolOutput;
-    const rawLength = JSON.stringify(fields.toolOutput, null, 2).length;
+    const rawLength = renderObservationField(fields.toolOutput).length;
     if (rawLength <= maxChars) return fields.toolOutput;
     for (const h of output.structuredPatch) {
       if (!h || Object.keys(h).some(k => !['oldStart', 'oldLines', 'newStart', 'newLines', 'lines'].includes(k))
@@ -261,7 +274,7 @@ function compactEditOutput(fields: { toolInput: unknown; toolOutput: unknown }, 
 
 export async function optimizeObservationFields(
   fields: { toolInput: unknown; toolOutput: unknown },
-  compress: FieldCompressor,
+  compress: FieldCompressor | null,
   context: { sessionDbId: number; toolName?: string },
   maxChars: number = OBS_PROMPT_FIELD_MAX_CHARS,
   timeoutMs: number | (() => number) = FIELD_OPTIMIZE_TIMEOUT_MS,

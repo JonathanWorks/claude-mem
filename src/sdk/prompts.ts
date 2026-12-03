@@ -10,8 +10,9 @@ export const SUMMARY_MODE_MARKER = 'MODE SWITCH: PROGRESS SUMMARY';
 export interface Observation {
   id: number;
   tool_name: string;
-  tool_input: string;
-  tool_output: string;
+  /** Parsed value, or the stored JSON text; rendered once by renderObservationField. */
+  tool_input: unknown;
+  tool_output: unknown;
   created_at_epoch: number;
   cwd?: string;
 }
@@ -353,11 +354,113 @@ export function stripImagePayloadsFromField(value: unknown): unknown {
   return stripped === parsed ? value : stripped;
 }
 
-function truncateObservationField(value: unknown, maxChars: number = OBS_PROMPT_FIELD_MAX_CHARS): string {
-  // JSON.stringify returns undefined for undefined / functions / symbols;
-  // fall back to empty string so the call sites (template literal output)
-  // and the length check below stay well-defined.
-  const raw = JSON.stringify(value, null, 2) ?? '';
+// A field is stored as JSON text (the ingest boundary stringifies it) and a
+// caller that stringifies the stored text again adds one more layer. Three
+// layers cover stored text plus a stringify or two on the way in.
+const MAX_FIELD_DECODE_LAYERS = 3;
+
+/**
+ * Peel the JSON text a field arrives wrapped in. Only text that opens like a
+ * JSON object, array or string is parsed; anything else, or text that fails to
+ * parse (a log line such as "[INFO] x"), is returned as it is.
+ */
+export function decodeObservationField(value: unknown): unknown {
+  let current = value;
+  for (let layer = 0; layer < MAX_FIELD_DECODE_LAYERS; layer++) {
+    if (typeof current !== 'string') return current;
+    const first = current.trimStart()[0];
+    if (first !== '{' && first !== '[' && first !== '"') return current;
+    try {
+      current = JSON.parse(current);
+    } catch {
+      return current;
+    }
+  }
+  return current;
+}
+
+/** JSON insignificant whitespace (RFC 8259 section 2). */
+function isJsonWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
+/**
+ * Remove the insignificant whitespace from text that is already known to be
+ * valid JSON, without parsing it: every string and number token is copied
+ * byte for byte, so digits past 2^53, spellings such as `1e-05` and
+ * duplicate object keys all survive, which a parse and re-serialize loses.
+ */
+function compactJsonText(text: string): string {
+  let out = '';
+  let keepFrom = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (code === 0x22) {
+      i++;
+      while (text.charCodeAt(i) !== 0x22) i += text.charCodeAt(i) === 0x5c ? 2 : 1;
+      i++;
+    } else if (isJsonWhitespace(code)) {
+      out += text.slice(keepFrom, i);
+      while (i < text.length && isJsonWhitespace(text.charCodeAt(i))) i++;
+      keepFrom = i;
+    } else {
+      i++;
+    }
+  }
+  return out + text.slice(keepFrom);
+}
+
+/** Strip the string-literal layers a stored field may be wrapped in, decoding each literal only. */
+function unwrapJsonStringLayers(text: string): string {
+  let current = text;
+  for (let layer = 0; layer < MAX_FIELD_DECODE_LAYERS; layer++) {
+    if (current.trimStart()[0] !== '"') return current;
+    try {
+      const decoded: unknown = JSON.parse(current);
+      if (typeof decoded !== 'string') return current;
+      current = decoded;
+    } catch {
+      return current;
+    }
+  }
+  return current;
+}
+
+/**
+ * The text the observer reads for one payload field, encoded once: a string
+ * verbatim, anything else as compact JSON (indentation only adds characters
+ * that every cap and budget counts). Image payloads are withheld.
+ * Every size check on a field measures this text, not the stored form.
+ *
+ * A stored field is JSON text. It is never parsed and re-serialized unless an
+ * image payload had to be removed from it: parsing would round large integers
+ * through a double, collapse duplicate keys and rewrite number spellings
+ * (`1e-05`, `1E5`) into longer ones. Text that is a JSON object or array is
+ * only compacted lexically; text that is not JSON is returned as it is.
+ */
+export function renderObservationField(value: unknown): string {
+  if (typeof value !== 'string') {
+    const stripped = stripImagePayloads(value);
+    if (typeof stripped === 'string') return stripped;
+    // JSON.stringify returns undefined for undefined / functions / symbols.
+    return JSON.stringify(stripped) ?? '';
+  }
+  const text = unwrapJsonStringLayers(value);
+  const first = text.trimStart()[0];
+  if (first !== '{' && first !== '[') return text;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  const stripped = stripImagePayloads(parsed);
+  return stripped === parsed ? compactJsonText(text) : (JSON.stringify(stripped) ?? '');
+}
+
+function truncateObservationField(rendered: string, maxChars: number = OBS_PROMPT_FIELD_MAX_CHARS): string {
+  const raw = rendered;
   if (raw.length <= maxChars) return raw;
   const headChars = Math.max(0, Math.floor(maxChars * OBS_PROMPT_FIELD_HEAD_RATIO));
   const tailChars = Math.max(0, Math.floor(maxChars * OBS_PROMPT_FIELD_TAIL_RATIO));
@@ -396,51 +499,54 @@ export function buildObservationPromptParts(
   fieldMaxChars: number = OBS_PROMPT_FIELD_MAX_CHARS,
   restateSchema: boolean = false,
 ): ObservationPromptParts {
-  let toolInput: any;
-  let toolOutput: any;
-
-  try {
-    toolInput = typeof obs.tool_input === 'string' ? JSON.parse(obs.tool_input) : obs.tool_input;
-  } catch (error: unknown) {
-    logger.debug('SDK', 'Tool input is plain string, using as-is', {
-      toolName: obs.tool_name
-    }, error instanceof Error ? error : new Error(String(error)));
-    toolInput = obs.tool_input;
-  }
-
-  try {
-    toolOutput = typeof obs.tool_output === 'string' ? JSON.parse(obs.tool_output) : obs.tool_output;
-  } catch (error: unknown) {
-    logger.debug('SDK', 'Tool output is plain string, using as-is', {
-      toolName: obs.tool_name
-    }, error instanceof Error ? error : new Error(String(error)));
-    toolOutput = obs.tool_output;
-  }
-
   return {
     header: `<observed_from_primary_session>
   <what_happened>${obs.tool_name}</what_happened>
   <occurred_at>${new Date(obs.created_at_epoch).toISOString()}</occurred_at>${obs.cwd ? `\n  <working_directory>${obs.cwd}</working_directory>` : ''}`,
-    parameters: truncateObservationField(stripImagePayloadsFromField(toolInput), fieldMaxChars),
-    outcome: truncateObservationField(stripImagePayloadsFromField(toolOutput), fieldMaxChars),
+    parameters: truncateObservationField(renderObservationField(obs.tool_input), fieldMaxChars),
+    outcome: truncateObservationField(renderObservationField(obs.tool_output), fieldMaxChars),
     restateSchema,
   };
 }
 
-export function renderObservationPrompt(parts: ObservationPromptParts): string {
-  const { parameters, outcome, restateSchema } = parts;
-  const redactionHint = hasRedactionMarker(parameters + outcome) ? `\n${REDACTION_MARKER_HINT}\n` : '';
-
+/** One tool use as the observer sees it, without the instructions that follow it. */
+export function renderObservationBody(parts: ObservationPromptParts): string {
   return `${parts.header}
-  <parameters>${parameters}</parameters>
-  <outcome>${outcome}</outcome>
-</observed_from_primary_session>
+  <parameters>${parts.parameters}</parameters>
+  <outcome>${parts.outcome}</outcome>
+</observed_from_primary_session>`;
+}
 
-If a <parameters> or <outcome> block above contains an "<elided chars=... />" marker, that field was truncated to fit the observer's context window. Describe only what you can see in the kept portion and do not infer details about the elided range.
+/**
+ * The instructions that close a prompt, once however many tool uses precede
+ * them. A redaction hint appears when any use carries a marker, and the schema
+ * reminder when any use asks for it. Wording turns plural for a batch so a
+ * reply covers every use rather than only the last.
+ */
+export function renderObservationFooter(parts: ObservationPromptParts[]): string {
+  const many = parts.length > 1;
+  const redactionHint = parts.some(part => hasRedactionMarker(part.parameters + part.outcome))
+    ? `\n${REDACTION_MARKER_HINT}\n` : '';
+  const restateSchema = parts.some(part => part.restateSchema);
+  const blocks = many ? 'in the tool uses above' : 'above';
+  const skipped = many ? 'if any of these tool uses should be skipped' : 'if this tool use should be skipped';
+  const complete = many ? 'complete these tool uses' : 'complete this tool use';
+
+  return `If a <parameters> or <outcome> block ${blocks} contains an "<elided chars=... />" marker, that field was truncated to fit the observer's context window. Describe only what you can see in the kept portion and do not infer details about the elided range.
 ${redactionHint}
-Return either one or more <observation>...</observation> blocks, or <skip_summary reason="noise" /> if this tool use should be skipped.
+Return either one or more <observation>...</observation> blocks, or <skip_summary reason="noise" /> ${skipped}.
 Concrete debugging findings from logs, queue state, database rows, session routing, or code-path inspection count as durable discoveries and should be recorded.
-Never reply with an empty response, or with prose such as "Skipping", "No substantive tool executions", or any explanation outside XML. Only <observation> blocks or the <skip_summary /> sentinel complete this tool use; anything else is asked again once, then discarded.${restateSchema ? `\n${OBSERVATION_SCHEMA_REMINDER}` : ''}`;
+Never reply with an empty response, or with prose such as "Skipping", "No substantive tool executions", or any explanation outside XML. Only <observation> blocks or the <skip_summary /> sentinel ${complete}; anything else is asked again once, then discarded.${restateSchema ? `\n${OBSERVATION_SCHEMA_REMINDER}` : ''}`;
+}
+
+/** Tool uses in order, each optionally preceded by a prefix, then one footer. */
+export function renderObservationBatch(items: Array<{ parts: ObservationPromptParts; prefix?: string }>): string {
+  const bodies = items.map(item => (item.prefix ?? '') + renderObservationBody(item.parts));
+  return `${bodies.join('\n\n')}\n\n${renderObservationFooter(items.map(item => item.parts))}`;
+}
+
+export function renderObservationPrompt(parts: ObservationPromptParts): string {
+  return renderObservationBatch([{ parts }]);
 }
 
 /** Restated once after a reply that used tags outside the observation schema (#3461). */

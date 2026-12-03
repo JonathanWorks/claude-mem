@@ -502,6 +502,11 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
   protected readonly rejectAbortedObservation: boolean = false;
 
   /** Providers may extend an observation request with immediately available work. */
+  /** True when this backend runs on local hardware, so oversized fields are cut, not condensed. */
+  protected isLocalObserverBackend(_config: TConfig): boolean {
+    return false;
+  }
+
   protected observationTurnPrompt(_session: ActiveSession, _message: PendingMessageWithId, prompt: ObservationPromptParts): string {
     return renderObservationPrompt(prompt);
   }
@@ -542,9 +547,11 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
       promptNumber: message.prompt_number ?? session.lastPromptNumber,
     };
     const fieldMaxChars = observationFieldMaxChars(session.observerContextWindowTokens);
+    // A local backend gets the deterministic head/tail cut instead of a second
+    // model call that would queue behind the observer's own requests.
     const optimized = await optimizeObservationFields(
       { toolInput: message.tool_input, toolOutput: message.tool_response },
-      (text, budgetChars, signal, deadlineMs) => this.compressField(
+      this.isLocalObserverBackend(config) ? null : (text, budgetChars, signal, deadlineMs) => this.compressField(
         text, budgetChars, config, signal, deadlineMs, generationLabel(session, 'field_compression'),
       ),
       { sessionDbId: session.sessionDbId, toolName: message.tool_name },
@@ -557,8 +564,8 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     const obsPrompt = buildObservationPromptParts({
       id: 0,
       tool_name: message.tool_name!,
-      tool_input: JSON.stringify(optimized.toolInput),
-      tool_output: JSON.stringify(optimized.toolOutput),
+      tool_input: optimized.toolInput,
+      tool_output: optimized.toolOutput,
       created_at_epoch: originalTimestamp ?? Date.now(),
       cwd: message.cwd
     }, fieldMaxChars, takeObserverSchemaReminder(session));

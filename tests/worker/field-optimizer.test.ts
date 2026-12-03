@@ -10,6 +10,7 @@ import {
 } from '../../src/services/worker/field-optimizer.js';
 import { CHARS_PER_TOKEN_ESTIMATE } from '../../src/services/context/types.js';
 import { logger } from '../../src/utils/logger.js';
+import { buildObservationPromptParts, renderObservationField } from '../../src/sdk/prompts.js';
 import {
   condenseInputMaxTokens,
   estimateCondenseTokens,
@@ -238,7 +239,7 @@ describe('a field too large for the observer model\'s condense prompt skips the 
       expect(calls).toBe(0);
       expect(warn).toHaveBeenCalledTimes(1);
       const fields = warn.mock.calls[0][2] as Record<string, unknown>;
-      expect(fields.estimatedTokens).toBe(estimateCondenseTokens(JSON.stringify(huge, null, 2)));
+      expect(fields.estimatedTokens).toBe(estimateCondenseTokens(renderObservationField(huge)));
       expect(fields.maxTokens).toBe(condenseInputMaxTokens(32_768));
     } finally {
       warn.mockRestore();
@@ -290,5 +291,49 @@ describe('a field too large for the observer model\'s condense prompt skips the 
     expect(calls).toBe(0);
     await optimizeField(huge, compress, CTX, MAX);
     expect(calls).toBe(1);
+  });
+});
+
+describe('a local backend cuts an oversized field instead of condensing it', () => {
+  it('returns the field untouched and never calls a compressor', async () => {
+    const value = { body: 'x'.repeat(40_000) };
+    expect(await optimizeField(value, null, CTX, 16_000)).toBe(value);
+  });
+
+  it('leaves the cut to the prompt builder, whose marker states how much was removed', async () => {
+    const value = 'y'.repeat(40_000);
+    const { toolOutput } = await optimizeObservationFields(
+      { toolInput: { a: 1 }, toolOutput: value }, null, { sessionDbId: 1, toolName: 'Bash' }, 16_000);
+    const parts = buildObservationPromptParts(
+      { id: 0, tool_name: 'Bash', tool_input: { a: 1 }, tool_output: toolOutput, created_at_epoch: 0 }, 16_000);
+
+    const rendered = renderObservationField(value).length;
+    const kept = parts.outcome.replace(/\n\.\.\. <elided[^>]*\/> \.\.\.\n/, '').length;
+    expect(parts.outcome).toContain(`<elided chars="${rendered - kept}" original_size_chars="${rendered}" reason="oversize" />`);
+    expect(parts.outcome.length).toBeLessThan(rendered);
+  });
+
+  it('still strips images and compacts an Edit result without a model call', async () => {
+    const base64 = 'A'.repeat(50_000);
+    const { toolOutput } = await optimizeObservationFields(
+      { toolInput: {}, toolOutput: { content: [{ type: 'image', source: { type: 'base64', data: base64 } }] } },
+      null, { sessionDbId: 1, toolName: 'Read' }, 16_000);
+    expect(JSON.stringify(toolOutput)).not.toContain('AAAAAAAAAA');
+  });
+
+  it('still condenses on a hosted backend', async () => {
+    const compress: FieldCompressor = async () => ok('short summary');
+    const out = await optimizeField({ body: 'x'.repeat(40_000) }, compress, CTX, 16_000);
+    expect(String(out)).toContain('<condensed');
+  });
+
+  it('measures the rendered text, so a field that fits once decoded is not condensed', async () => {
+    let calls = 0;
+    const compress: FieldCompressor = async () => { calls++; return ok('nope'); };
+    const text = 'a\n'.repeat(400);
+    const stored = JSON.stringify(text);
+    expect(stored.length).toBeGreaterThan(700);
+    expect(await optimizeField(stored, compress, CTX, 810)).toBe(stored);
+    expect(calls).toBe(0);
   });
 });

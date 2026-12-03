@@ -12,6 +12,8 @@ import type { DatabaseManager } from '../../src/services/worker/DatabaseManager.
 import type { SessionManager } from '../../src/services/worker/SessionManager.js';
 import type { ActiveSession } from '../../src/services/worker-types.js';
 import { observationFieldMaxChars } from '../../src/services/worker/context-window.js';
+import { buildObservationPrompt } from '../../src/sdk/prompts.js';
+import { REDACTION_MARKER_HINT } from '../../src/utils/redaction.js';
 
 const SETTING = 'CLAUDE_MEM_CLAUDE_OBSERVATION_BATCH_SIZE';
 
@@ -82,11 +84,15 @@ describe('Claude observer batches queued events', () => {
   let previous: string | undefined;
   const answeringPacer = { mark: () => 0, waitForAnswer: async () => 'answered' };
 
-  async function feed(events: QueuedMessage[]): Promise<string[]> {
+  async function feed(
+    events: QueuedMessage[],
+    options: { compressField?: unknown; session?: Partial<ActiveSession> } = {},
+  ): Promise<string[]> {
     const provider = new ClaudeProvider(dbManager, sessionManagerHolding(events)) as any;
     const prompts: string[] = [];
     const generator = provider.createMessageGenerator(
-      makeSession(), { lastCwd: undefined }, { current: null }, undefined, undefined, answeringPacer,
+      { ...makeSession(), ...options.session }, { lastCwd: undefined }, { current: null }, undefined,
+      options.compressField, answeringPacer,
     );
     for await (const message of generator) prompts.push(String(message.message.content));
     return prompts;
@@ -202,5 +208,128 @@ describe('Claude observer batches queued events', () => {
     expect(prompts.reduce((n, p) => n + eventsIn(p), 0)).toBe(6);
     // The first prompt also carries the init prompt; the rest are batches alone.
     for (const p of prompts.slice(1)) expect(p.length).toBeLessThanOrEqual(2 * cap);
+  });
+
+  it('puts one instruction footer after the last tool use of a batch', async () => {
+    process.env[SETTING] = '3';
+    const [prompt] = await feed(files(3).map(f => readEvent(f)));
+
+    expect(eventsIn(prompt)).toBe(3);
+    expect(prompt.split('Return either one or more').length - 1).toBe(1);
+    expect(prompt.split('If a <parameters> or <outcome> block').length - 1).toBe(1);
+    expect(prompt.indexOf('Return either one or more')).toBeGreaterThan(prompt.lastIndexOf('</observed_from_primary_session>'));
+  });
+
+  it('sends a single event with the same bytes as buildObservationPrompt', async () => {
+    process.env[SETTING] = '1';
+    const [prompt] = await feed([readEvent('only.ts')]);
+
+    const expected = buildObservationPrompt({
+      id: 0, tool_name: 'Read', tool_input: { file_path: 'only.ts' }, tool_output: 'contents of only.ts',
+      created_at_epoch: 0,
+    }, observationFieldMaxChars(undefined)).replace(/<occurred_at>[^<]*<\/occurred_at>/, '');
+    expect(prompt.replace(/<occurred_at>[^<]*<\/occurred_at>/, '')).toContain(expected);
+  });
+
+  it('shows the redaction hint once when only a later event carries a marker', async () => {
+    process.env[SETTING] = '3';
+    const [prompt] = await feed([
+      readEvent('a.ts'),
+      readEvent('b.ts', { tool_response: "contents of b <redacted type='token'>" }),
+      readEvent('c.ts'),
+    ]);
+
+    expect(eventsIn(prompt)).toBe(3);
+    expect(prompt.split(REDACTION_MARKER_HINT).length - 1).toBe(1);
+  });
+
+  it('renders a stored JSON payload once, not as an escaped string inside a string', async () => {
+    process.env[SETTING] = '1';
+    const stored = JSON.stringify({ file_path: '/a', content: 'x "q"\n\ty' });
+    const [prompt] = await feed([readEvent('stored.ts', { tool_input: stored, tool_response: JSON.stringify('contents of stored') })]);
+
+    expect(prompt).toContain('"file_path":"/a"');
+    expect(prompt).not.toContain('\\"file_path');
+    expect(prompt).toContain('<outcome>contents of stored</outcome>');
+  });
+
+  describe('backlog rows loaded from the ledger', () => {
+    const ledgerRow = (file: string, prompt: number, cwd: string, overrides: QueuedMessage = {}) =>
+      readEvent(file, { prompt_number: prompt, cwd, ...overrides });
+
+    it('split at a prompt-number change, so one reply files under one prompt', async () => {
+      process.env[SETTING] = '8';
+      const prompts = await feed([
+        ledgerRow('l1.ts', 1, '/a'), ledgerRow('l2.ts', 1, '/a'), ledgerRow('l3.ts', 2, '/a'),
+      ]);
+
+      expect(prompts.map(eventsIn)).toEqual([2, 1]);
+      expect(prompts[0]).not.toContain('l3.ts');
+    });
+
+    it('still split at a cwd change, so one reply never mixes project roots', async () => {
+      process.env[SETTING] = '8';
+      const prompts = await feed([
+        ledgerRow('l1.ts', 1, '/a'), ledgerRow('l2.ts', 2, '/b'), ledgerRow('l3.ts', 2, '/b'),
+      ]);
+
+      expect(prompts.map(eventsIn)).toEqual([1, 2]);
+      expect(prompts[0]).not.toContain('/b');
+    });
+
+    it('split at the same changes when the rows are live', async () => {
+      process.env[SETTING] = '8';
+      const prompts = await feed([
+        readEvent('v1.ts', { prompt_number: 1, cwd: '/a' }),
+        readEvent('v2.ts', { prompt_number: 2, cwd: '/b' }),
+        readEvent('v3.ts', { prompt_number: 2, cwd: '/b' }),
+      ]);
+
+      expect(prompts.map(eventsIn)).toEqual([1, 2]);
+    });
+
+    it('never batch with a live row that has a different prompt number', async () => {
+      process.env[SETTING] = '8';
+      const prompts = await feed([
+        ledgerRow('l1.ts', 1, '/a'), readEvent('live.ts', { prompt_number: 2, cwd: '/a' }),
+      ]);
+
+      expect(prompts.map(eventsIn)).toEqual([1, 1]);
+    });
+
+    it('still split at an agent change', async () => {
+      process.env[SETTING] = '8';
+      const prompts = await feed([
+        ledgerRow('a1.ts', 1, '/a', { agentId: 'agent-a', agentType: 'general-purpose' }),
+        ledgerRow('b1.ts', 1, '/a', { agentId: 'agent-b', agentType: 'general-purpose' }),
+      ]);
+
+      expect(prompts.map(eventsIn)).toEqual([1, 1]);
+    });
+  });
+
+  describe('a field over the cap on a local backend', () => {
+    const huge = (cap: number) => readEvent('huge.ts', { tool_response: 'contents of huge '.padEnd(cap * 2, 'x') });
+
+    it('is cut with an elision marker and never sent to the compressor', async () => {
+      process.env[SETTING] = '1';
+      const compressor = mock(async () => ({ text: 'summary', truncated: false }));
+      const cap = observationFieldMaxChars(undefined);
+      const [prompt] = await feed([huge(cap)], { compressField: compressor, session: { observerBackendLocal: true } });
+
+      expect(compressor).not.toHaveBeenCalled();
+      expect(prompt).toMatch(/<elided chars="\d+" original_size_chars="\d+" reason="oversize" \/>/);
+      expect(prompt).not.toContain('<condensed');
+    });
+
+    it('is condensed by the compressor on a hosted backend', async () => {
+      process.env[SETTING] = '1';
+      const compressor = mock(async () => ({ text: 'a faithful summary', truncated: false }));
+      const cap = observationFieldMaxChars(undefined);
+      const [prompt] = await feed([huge(cap)], { compressField: compressor, session: { observerBackendLocal: false } });
+
+      expect(compressor).toHaveBeenCalledTimes(1);
+      expect(prompt).toContain('<condensed');
+    });
   });
 });

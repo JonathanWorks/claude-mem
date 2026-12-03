@@ -28,8 +28,13 @@ import {
   isDependencyStatusInCooldown,
   recordCodexCliSetupRequired,
 } from '../../shared/dependency-health.js';
-import { OBS_PROMPT_FIELD_MAX_CHARS, type ObservationPromptParts } from '../../sdk/prompts.js';
-import { observationMetadata, queuedObservationPrompt, boundObservationPrompt, sameObservationContext } from './codex-observation-batch.js';
+import {
+  OBS_PROMPT_FIELD_MAX_CHARS,
+  renderObservationBatch,
+  renderObservationField,
+  type ObservationPromptParts,
+} from '../../sdk/prompts.js';
+import { observationMetadata, queuedObservationParts, boundObservationParts, sameObservationContext } from './codex-observation-batch.js';
 import { logger } from '../../utils/logger.js';
 
 interface CodexConfig {
@@ -249,22 +254,24 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
     const count = boundedInteger(settings.CLAUDE_MEM_CODEX_OBSERVATION_BATCH_SIZE, 8, 32);
     const configuredChars = boundedInteger(settings.CLAUDE_MEM_CODEX_OBSERVATION_BATCH_MAX_CHARS, 32_000, 128_000);
     const maxChars = configuredChars >= 4_000 ? configuredChars : 32_000;
-    let combined = boundObservationPrompt(prompt, maxChars, observationMetadata(first));
+    const items = [{ parts: boundObservationParts(prompt, maxChars, observationMetadata(first)), prefix: observationMetadata(first) }];
     for (let size = 1; size < count; size++) {
-      let addition = '';
+      let addition: (typeof items)[number] | null = null;
       const next = this.sessionManager.claimNextObservation(session.sessionDbId, candidate => {
         if (!sameObservationContext(first, candidate)) return false;
         // Do not add an oversized field that would need its own compression pass.
         if ([candidate.tool_input, candidate.tool_response].some(field =>
-          (JSON.stringify(field, null, 2) ?? '').length > OBS_PROMPT_FIELD_MAX_CHARS)) return false;
+          renderObservationField(field).length > OBS_PROMPT_FIELD_MAX_CHARS)) return false;
         const rawChars = JSON.stringify([candidate.tool_input, candidate.tool_response]).length;
-        addition = queuedObservationPrompt(candidate);
-        return Math.max(rawChars, addition.length) + combined.length + 2 <= maxChars;
+        addition = { parts: queuedObservationParts(candidate), prefix: observationMetadata(candidate) };
+        // The batch is measured as sent: every item and the one footer.
+        const currentChars = renderObservationBatch(items).length;
+        return Math.max(currentChars + 2 + rawChars, renderObservationBatch([...items, addition]).length) <= maxChars;
       });
-      if (!next) break;
-      combined += '\n\n' + addition;
+      if (!next || !addition) break;
+      items.push(addition);
     }
-    return combined;
+    return renderObservationBatch(items);
   }
 
   protected missingApiKeyError(): Error {
