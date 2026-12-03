@@ -31,9 +31,15 @@ import { keysForEndpoint } from '../../shared/cmem-gateway.js';
 import { describeNetworkFailure, isConnectionRefused, networkFailureSuffix } from '../../shared/network-failure.js';
 import { resolveOpenAICompatPreset, type OpenAICompatPreset } from '../../shared/openai-compat-presets.js';
 import { buildKeyPool, resolvePoolKeys, retryPolicyForPool, withKeyPool } from '../../shared/api-key-pool.js';
+import { isLocalEndpointUrl, isLocalObserverBackend } from '../../shared/local-endpoint.js';
 import { logger } from '../../utils/logger.js';
 import type { ActiveSession, ConversationMessage, PendingMessageWithId } from '../worker-types.js';
-import { buildObservationPrompt, renderObservationPrompt, type ObservationPromptParts } from '../../sdk/prompts.js';
+import {
+  buildObservationPromptParts,
+  renderObservationBatch,
+  renderObservationField,
+  type ObservationPromptParts,
+} from '../../sdk/prompts.js';
 import { observationFieldMaxChars } from './context-window.js';
 import { boundedInteger } from './CodexAppServerPool.js';
 import { sameObservationContext } from './codex-observation-batch.js';
@@ -139,35 +145,6 @@ export interface OpenAICompatConfig {
   requiresApiKey: boolean;
   /** Set for a Telegram wrap-up request (OpenAICompatibleProvider.formatTelegramWrapup). */
   plainText?: boolean;
-}
-
-/**
- * True for an endpoint on this machine or this network, where an
- * OpenAI-compatible server (Ollama, LM Studio, a bare vLLM) legitimately
- * accepts any bearer token or none.
- *
- * A remote endpoint is assumed to want a key. That is the safe default: being
- * told to set one is a clear, fixable message, whereas the alternative is a
- * provider that reports itself available and fails every observation with a
- * 401. A remote server that genuinely needs no auth still works — set
- * CLAUDE_MEM_OPENAI_COMPAT_API_KEY to any non-empty value.
- */
-export function isLocalEndpointUrl(rawUrl: string): boolean {
-  let host: string;
-  try {
-    host = new URL(rawUrl).hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-  // URL() keeps IPv6 hosts in brackets.
-  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-  if (bare === 'localhost' || bare.endsWith('.localhost') || bare.endsWith('.local')) return true;
-  if (bare === '::1' || bare === '0.0.0.0' || bare === '::') return true;
-  if (/^127\./.test(bare)) return true;
-  if (/^10\./.test(bare)) return true;
-  if (/^192\.168\./.test(bare)) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(bare)) return true;
-  return false;
 }
 
 /**
@@ -472,6 +449,8 @@ function errorText(error: unknown): string {
   return `${error.message}\n${cause}`;
 }
 
+export { isLocalEndpointUrl };
+
 export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatConfig> {
   protected readonly providerName = 'OpenAI-compatible';
   protected readonly syntheticIdPrefix = 'openai-compat';
@@ -496,28 +475,33 @@ export class OpenAICompatProvider extends OpenAICompatibleProvider<OpenAICompatC
     // Like the Claude observer, add events only within two window-aware field
     // caps. The first event keeps its normal condensation/rendering path.
     const maxChars = 2 * fieldMaxChars;
-    let combined = renderObservationPrompt(prompt);
+    const items: Array<{ parts: ObservationPromptParts }> = [{ parts: prompt }];
     for (let size = 1; size < count; size++) {
-      let addition = '';
+      let addition: ObservationPromptParts | null = null;
       const next = this.sessionManager.claimNextObservation(session.sessionDbId, candidate => {
         if (!sameObservationContext(first, candidate)) return false;
         // Oversized fields need their own asynchronous condensation pass.
         if ([candidate.tool_input, candidate.tool_response].some(field =>
-          (JSON.stringify(field, null, 2) ?? '').length > fieldMaxChars)) return false;
-        addition = buildObservationPrompt({
+          renderObservationField(field).length > fieldMaxChars)) return false;
+        addition = buildObservationPromptParts({
           id: candidate._persistentId,
           tool_name: candidate.tool_name!,
-          tool_input: JSON.stringify(candidate.tool_input),
-          tool_output: JSON.stringify(candidate.tool_response),
+          tool_input: candidate.tool_input,
+          tool_output: candidate.tool_response,
           created_at_epoch: candidate._originalTimestamp,
           cwd: candidate.cwd,
         }, fieldMaxChars);
-        return combined.length + 2 + addition.length <= maxChars;
+        // The batch is measured as sent: every item and the one footer.
+        return renderObservationBatch([...items, { parts: addition }]).length <= maxChars;
       });
-      if (!next) break;
-      combined += '\n\n' + addition;
+      if (!next || !addition) break;
+      items.push({ parts: addition });
     }
-    return combined;
+    return renderObservationBatch(items);
+  }
+
+  protected override isLocalObserverBackend(config: OpenAICompatConfig): boolean {
+    return isLocalObserverBackend(config.model, config.apiUrl);
   }
 
   protected missingApiKeyError(): Error {

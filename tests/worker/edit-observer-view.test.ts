@@ -2,6 +2,7 @@ import { test, expect } from 'bun:test';
 import { optimizeObservationFields } from '../../src/services/worker/field-optimizer.js';
 import { ingestObservation, setIngestContext } from '../../src/services/worker/http/shared.js';
 import { createServer } from 'node:http';
+import { renderObservationField } from '../../src/sdk/prompts.js';
 
 const input = { file_path: '/fixture/huge.ts', old_string: 'old()', new_string: 'new()', replace_all: false };
 // Over the field cap, under the fallback window's condense ceiling.
@@ -60,20 +61,19 @@ test('native Edit observer view removes redundant patch bytes for objects and HT
   }
 });
 
-test('Edit budget uses the same escaped representation as optimizeField', async () => {
-  const lines = [...Array(1800).fill(' "'), '-old()', '+new()'];
-  const raw = { ...output, structuredPatch: [{ oldStart: 1, oldLines: 1801,
-    newStart: 1, newLines: 1801, lines }] };
-  expect(JSON.stringify(raw).length).toBeLessThan(16000);
+test('Edit budget measures the same rendered text as optimizeField', async () => {
+  const lines = [...Array(3000).fill(' "'), '-old()', '+new()'];
+  const raw = { ...output, structuredPatch: [{ oldStart: 1, oldLines: 3001,
+    newStart: 1, newLines: 3001, lines }] };
   for (const value of [raw, JSON.stringify(raw)]) {
-    expect(JSON.stringify(value, null, 2).length).toBeGreaterThan(16000);
+    expect(renderObservationField(value).length).toBeGreaterThan(16000);
     const fields = { toolInput: JSON.stringify(input), toolOutput: value };
     const before = JSON.stringify(fields);
     let calls = 0;
     const result = await optimizeObservationFields(fields, async () => { calls++; return null; },
       { sessionDbId: 0, toolName: 'Edit' });
     expect(calls).toBe(0);
-    expect(JSON.stringify(result.toolOutput, null, 2).length).toBeLessThan(16000);
+    expect(renderObservationField(result.toolOutput).length).toBeLessThan(16000);
     expect(result.toolOutput).toMatchObject({ oldString: 'old()', newString: 'new()' });
     expect(JSON.stringify(fields)).toBe(before);
   }

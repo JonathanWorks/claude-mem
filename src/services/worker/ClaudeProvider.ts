@@ -2,7 +2,16 @@
 import { DatabaseManager } from './DatabaseManager.js';
 import { SessionManager } from './SessionManager.js';
 import { logger } from '../../utils/logger.js';
-import { buildInitPrompt, buildObservationPrompt, buildSummaryPrompt, buildContinuationPrompt } from '../../sdk/prompts.js';
+import {
+  buildInitPrompt,
+  buildObservationPromptParts,
+  buildSummaryPrompt,
+  buildContinuationPrompt,
+  renderObservationBatch,
+  renderObservationField,
+  type ObservationPromptParts,
+} from '../../sdk/prompts.js';
+import { isLocalObserverBackend } from '../../shared/local-endpoint.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH, OBSERVER_WORKING_DIRECTORY_ERROR_PREFIX, paths } from '../../shared/paths.js';
 import {
@@ -437,6 +446,7 @@ export class ClaudeProvider {
         standIn: session.claudeAuthOverride ?? undefined,
       }));
       session.observerAuth = observerCredentialOf(isolatedEnv);
+      session.observerBackendLocal = isLocalObserverBackend(String(modelId ?? ''), isolatedEnv.ANTHROPIC_BASE_URL);
       // A quota-fallback run is labelled by what it actually bills: the quota
       // guard protects a login it runs on, and never pauses a key.
       const authMethod = !session.claudeAuthOverride ? getAuthMethodDescription()
@@ -1271,10 +1281,12 @@ export class ClaudeProvider {
           promptNumber: message.prompt_number ?? session.lastPromptNumber,
         };
         const fieldMaxChars = observationFieldMaxChars(session.observerContextWindowTokens);
+        // A local backend gets the deterministic head/tail cut instead of a
+        // second model call that would queue behind the observer's own requests.
         const optimized = compressField
           ? await optimizeObservationFields(
               { toolInput: message.tool_input, toolOutput: message.tool_response },
-              compressField,
+              session.observerBackendLocal ? null : compressField,
               { sessionDbId: session.sessionDbId, toolName: message.tool_name },
               fieldMaxChars,
               resolveFieldOptimizeTimeoutMs,
@@ -1282,15 +1294,15 @@ export class ClaudeProvider {
             )
           : { toolInput: message.tool_input, toolOutput: message.tool_response };
 
-        const obsPrompt = buildObservationPrompt({
+        const obsParts = buildObservationPromptParts({
           id: 0, // Not used in prompt
           tool_name: message.tool_name!,
-          tool_input: JSON.stringify(optimized.toolInput),
-          tool_output: JSON.stringify(optimized.toolOutput),
+          tool_input: optimized.toolInput,
+          tool_output: optimized.toolOutput,
           created_at_epoch: Date.now(),
           cwd: message.cwd
         }, fieldMaxChars, takeObserverSchemaReminder(session));
-        const batchPrompt = this.withQueuedObservations(session, message, obsPrompt, fieldMaxChars);
+        const batchPrompt = this.withQueuedObservations(session, message, obsParts, fieldMaxChars);
 
         session.conversationHistory.push({ role: 'user', content: batchPrompt });
 
@@ -1345,15 +1357,17 @@ export class ClaudeProvider {
    * One prompt per queued event let a busy session's backlog grow faster than
    * its single observer could drain it. Claim the queued observations already
    * at the FIFO head that share this one's prompt number, agent and cwd into
-   * the same prompt, within a count and character budget, without waiting for
-   * more (the CodexProvider pattern). The claimed ids ride on the session, so
+   * the same prompt (the response processor files a reply under one prompt
+   * number and resolves paths against one cwd), within a count and character
+   * budget, without waiting for more (the CodexProvider pattern). The tool uses
+   * share one instruction footer. The claimed ids ride on the session, so
    * the normal confirm/reset covers the whole batch. A field too large for the
    * cap needs its own condensing pass, so it ends the batch.
    */
   private withQueuedObservations(
     session: ActiveSession,
     first: PendingMessageWithId,
-    firstPrompt: string,
+    firstParts: ObservationPromptParts,
     fieldMaxChars: number,
   ): string {
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
@@ -1362,27 +1376,28 @@ export class ClaudeProvider {
     // the size one event's prompt can already reach, so a fresh generation
     // still fits one prompt and the recycle limit keeps holding.
     const maxChars = 2 * fieldMaxChars;
-    let combined = firstPrompt;
+    const items: Array<{ parts: ObservationPromptParts }> = [{ parts: firstParts }];
     for (let size = 1; size < count; size++) {
-      let addition = '';
+      let addition: ObservationPromptParts | null = null;
       const next = this.sessionManager.claimNextObservation(session.sessionDbId, candidate => {
         if (!sameObservationContext(first, candidate)) return false;
         if ([candidate.tool_input, candidate.tool_response].some(field =>
-          (JSON.stringify(field, null, 2) ?? '').length > fieldMaxChars)) return false;
-        addition = buildObservationPrompt({
+          renderObservationField(field).length > fieldMaxChars)) return false;
+        addition = buildObservationPromptParts({
           id: 0,
           tool_name: candidate.tool_name!,
-          tool_input: JSON.stringify(candidate.tool_input),
-          tool_output: JSON.stringify(candidate.tool_response),
+          tool_input: candidate.tool_input,
+          tool_output: candidate.tool_response,
           created_at_epoch: Date.now(),
           cwd: candidate.cwd,
         }, fieldMaxChars);
-        return combined.length + 2 + addition.length <= maxChars;
+        // The batch is measured as sent: every item and the one footer.
+        return renderObservationBatch([...items, { parts: addition }]).length <= maxChars;
       });
-      if (!next) break;
-      combined += '\n\n' + addition;
+      if (!next || !addition) break;
+      items.push({ parts: addition });
     }
-    return combined;
+    return renderObservationBatch(items);
   }
 
   /**

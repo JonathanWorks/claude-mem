@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, mock } from 'bun:test';
+import { ModeManager } from '../../src/services/domain/ModeManager.js';
 import { CodexProvider } from '../../src/services/worker/CodexProvider.js';
 import { SessionManager } from '../../src/services/worker/SessionManager.js';
 import { observationMetadata, boundObservationPrompt } from '../../src/services/worker/codex-observation-batch.js';
@@ -54,6 +55,64 @@ describe('Codex observation batching', () => {
       h.render(h.first()); expect(h.session.claimedMessageIds).toEqual([id]);
     });
   }
+  it('puts one instruction footer after the last tool use of a batch', () => {
+    const h = harness(); for (let i = 0; i < 3; i++) h.enqueue({ toolUseId: `tool-${i}` });
+    const prompt = h.render(h.first());
+    expect(h.session.claimedMessageIds).toHaveLength(3);
+    expect(prompt.split('Return either one or more').length - 1).toBe(1);
+    expect(prompt.indexOf('Return either one or more')).toBeGreaterThan(prompt.lastIndexOf('</observed_from_primary_session>'));
+    expect(prompt.split('Observation metadata:').length - 1).toBe(3);
+  });
+
+  it('splits ledger-loaded rows at a prompt change, like live rows', () => {
+    const h = harness();
+    const first = h.enqueue({ prompt_number: 1, cwd: 'a', toolUseId: 'u1' });
+    h.enqueue({ prompt_number: 1, cwd: 'a', toolUseId: 'u2' });
+    const third = h.enqueue({ prompt_number: 2, cwd: 'a', toolUseId: 'u3' });
+    const prompt = h.render(h.first());
+    expect(h.session.claimedMessageIds).toHaveLength(2);
+    expect(h.session.claimedMessageIds).not.toContain(third);
+    expect(h.session.claimedMessageIds[0]).toBe(first);
+    expect(prompt).not.toContain('"promptNumber":2');
+  });
+
+  it('stops a ledger batch at a cwd change and keeps agents apart', () => {
+    const h = harness(); const id = h.enqueue({ prompt_number: 1, cwd: 'a' });
+    h.enqueue({ prompt_number: 1, cwd: 'b' }); h.render(h.first());
+    expect(h.session.claimedMessageIds).toEqual([id]);
+    const g = harness(); const gid = g.enqueue({ agentId: 'a' });
+    g.enqueue({ agentId: 'b' }); g.render(g.first());
+    expect(g.session.claimedMessageIds).toEqual([gid]);
+  });
+
+  it('stores every observation under its own tool use\'s prompt number across a prompt change', async () => {
+    ModeManager.getInstance().loadMode('code');
+    const h = harness();
+    h.enqueue({ prompt_number: 1, toolUseId: 'u1' }); h.enqueue({ prompt_number: 1, toolUseId: 'u2' });
+    h.enqueue({ prompt_number: 2, toolUseId: 'u3' }); h.enqueue({ prompt_number: 3, toolUseId: 'u4' });
+    const sent: string[] = [];
+    h.provider.query = async (history: any[]) => {
+      sent.push(history.at(-1).content);
+      return { content: `<observation><type>discovery</type><title>t${sent.length}</title><subtitle>s</subtitle>
+        <narrative>n</narrative><facts><fact>f</fact></facts><concepts><concept>how-it-works</concept></concepts>
+        <files_read></files_read><files_modified></files_modified></observation>` };
+    };
+    for (let i = 0; i < 3; i++) await h.process(h.first());
+    // Execution witness: three turns each reached storage.
+    expect(h.store).toHaveBeenCalledTimes(3);
+    expect(h.store.mock.calls.map((call: any) => call[4])).toEqual([1, 2, 3]);
+    expect(sent).toHaveLength(3);
+    expect(sent[0]).toContain('u1'); expect(sent[0]).toContain('u2'); expect(sent[0]).not.toContain('u3');
+    expect(sent[1]).toContain('u3'); expect(sent[1]).not.toContain('u4');
+    expect(h.buffer.getPendingCount(1)).toBe(0);
+  });
+
+  it('keeps the whole batch, footer included, within the character cap', () => {
+    const h = harness(8, 4000);
+    for (let i = 0; i < 6; i++) h.enqueue({ tool_response: 'z'.repeat(700) });
+    expect(h.render(h.first()).length).toBeLessThanOrEqual(4000);
+    expect(h.session.claimedMessageIds.length).toBeGreaterThan(1);
+  });
   it('enforces aggregate character cap without claiming the item that does not fit', () => {
     const h = harness(8, 4000); h.enqueue({ tool_response: 'a'.repeat(1500) }); h.enqueue({ tool_response: 'b'.repeat(1500) });
     expect(h.render(h.first()).length).toBeLessThanOrEqual(4000);
@@ -83,7 +142,7 @@ describe('Codex observation batching', () => {
         expect(bounded).toContain('<elided chars=');
         expect(bounded).toContain('</parameters>\n  <outcome>');
         expect(bounded).toContain('</outcome>\n</observed_from_primary_session>');
-        expect(bounded).toContain(field === 'tool_input' ? '<outcome>"data"</outcome>' : '"path": "file"');
+        expect(bounded).toContain(field === 'tool_input' ? '<outcome>data</outcome>' : '"path":"file"');
         expect(h.render(first)).toBe(bounded);
       });
     }

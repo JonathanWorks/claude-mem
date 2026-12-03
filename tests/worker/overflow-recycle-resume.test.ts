@@ -123,6 +123,48 @@ describe('observer resumes itself after recycling its conversation (#3800)', () 
     expect(starts).toBe(2);
   });
 
+  // Change 4 of the observer prompt-waste brief (a size-recycled session with
+  // owed rows waits for the periodic tick) was checked against this base and is
+  // already handled: the exit handler resumes an overflow:recycle generation
+  // itself (GeneratorRunner.ts, resumeGeneratorLater with a zero delay). These
+  // pin both halves of that contract with the backlog still pending and no
+  // ingest to prompt a restart.
+  it('restarts a size-recycled session that still holds owed rows, without the periodic tick', async () => {
+    const session = makeSession();
+    let starts = 0;
+    const { routes } = buildRoutes(session, async () => {
+      starts += 1;
+      if (starts === 1) {
+        session.abortReason = 'overflow:recycle';
+        return;
+      }
+      await new Promise<void>(() => {});
+    });
+
+    await routes.ensureGeneratorRunning(session.sessionDbId, 'owed-backlog');
+    await session.generatorPromise;
+    await nextTick();
+
+    expect(starts).toBe(2);
+  });
+
+  for (const reason of ['auth:observer_text', 'shutdown']) {
+    it(`does not restart on its own after an exit for ${reason}`, async () => {
+      const session = makeSession();
+      let starts = 0;
+      const { routes } = buildRoutes(session, async () => {
+        starts += 1;
+        session.abortReason = reason;
+      });
+
+      await routes.ensureGeneratorRunning(session.sessionDbId, 'owed-backlog');
+      await session.generatorPromise;
+      await nextTick();
+
+      expect(starts).toBe(1);
+    });
+  }
+
   it('resumes buffered work at once after a generator ends at a message boundary to switch providers (#4846)', async () => {
     const session = makeSession();
     let starts = 0;

@@ -54,6 +54,7 @@ describe('summary ledger recovery', () => {
       toolInput: `{"file":"${toolUseId}"}`,
       toolResponse: '{"ok":true}',
       createdAtEpoch,
+      promptNumber: createdAtEpoch,
       ...(summaryOwed === 'unset' ? {} : { summaryOwed }),
     });
   }
@@ -111,6 +112,18 @@ describe('summary ledger recovery', () => {
     // The arriving tool use was queued by its own capture, not replayed.
     expect(state('t3').summary_attempts).toBe(0);
     expect(state('t1').summary_attempts).toBe(1);
+  });
+
+  it('loads every row with the prompt number of its own tool use', () => {
+    const sessionDbId = newSession('a');
+    capture(sessionDbId, 't1', 1);
+    capture(sessionDbId, 't2', 2);
+    const manager = workerLifetime();
+
+    expect(manager.loadOwedToolUses(sessionDbId)).toBe(2);
+    const buffer = manager.getMessageBuffer();
+    const claimed = [buffer.claimNextMatching(sessionDbId, () => true), buffer.claimNextMatching(sessionDbId, () => true)];
+    expect(claimed.map(m => [m?.toolUseId, m?.prompt_number])).toEqual([['t1', 1], ['t2', 2]]);
   });
 
   it('a confirmed tool use is settled and never loaded again', async () => {

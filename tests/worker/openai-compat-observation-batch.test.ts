@@ -12,6 +12,7 @@ import { SettingsDefaultsManager } from '../../src/shared/SettingsDefaultsManage
 import { buildObservationPromptParts, renderObservationPrompt } from '../../src/sdk/prompts.js';
 import { observationFieldMaxChars } from '../../src/services/worker/context-window.js';
 import { ClassifiedProviderError } from '../../src/services/worker/provider-errors.js';
+import { REDACTION_MARKER_HINT } from '../../src/utils/redaction.js';
 import type { PendingMessage, PendingMessageWithId } from '../../src/services/worker-types.js';
 
 const SETTING = 'CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE';
@@ -152,6 +153,95 @@ describe('OpenAI-compatible observation batching (#4967)', () => {
       expect(h.session.claimedMessageIds).toEqual([id]);
     });
   }
+
+  it('puts one instruction footer after the last tool use of a batch', () => {
+    const h = harness('3');
+    h.enqueue({ tool_response: 'event-0' }); h.enqueue({ tool_response: 'event-1' }); h.enqueue({ tool_response: 'event-2' });
+    const prompt = h.render(h.first());
+    expect(h.session.claimedMessageIds).toHaveLength(3);
+    expect(prompt.split('Return either one or more').length - 1).toBe(1);
+    expect(prompt.indexOf('Return either one or more')).toBeGreaterThan(prompt.lastIndexOf('</observed_from_primary_session>'));
+  });
+
+  it('shows the redaction hint once when only a later event carries a marker', () => {
+    const h = harness('3');
+    h.enqueue(); h.enqueue({ tool_response: "token <redacted type='secret'>" }); h.enqueue();
+    const prompt = h.render(h.first());
+    expect(prompt.split(REDACTION_MARKER_HINT).length - 1).toBe(1);
+  });
+
+  it('splits ledger-loaded rows at a prompt change, stops at a cwd change, and splits live rows', () => {
+    const backlog = harness('4');
+    const firstId = backlog.enqueue({ prompt_number: 1, cwd: '/a' });
+    backlog.enqueue({ prompt_number: 2, cwd: '/a' });
+    backlog.render(backlog.first());
+    expect(backlog.session.claimedMessageIds).toEqual([firstId]);
+
+    const crossCwd = harness('4');
+    const first = crossCwd.enqueue({ prompt_number: 1, cwd: '/a' });
+    crossCwd.enqueue({ prompt_number: 1, cwd: '/b' });
+    crossCwd.render(crossCwd.first());
+    expect(crossCwd.session.claimedMessageIds).toEqual([first]);
+
+    const same = harness('4');
+    same.enqueue({ prompt_number: 1, cwd: '/a' });
+    same.enqueue({ prompt_number: 1, cwd: '/a' });
+    same.render(same.first());
+    expect(same.session.claimedMessageIds).toHaveLength(2);
+  });
+
+  it('treats a local endpoint and a local/ model as local, a hosted one as not', () => {
+    const h = harness();
+    const cfg = (model: string, apiUrl: string) => ({ model, apiUrl }) as any;
+    expect(h.provider.isLocalObserverBackend(cfg('local/memory', 'https://router.example.com/v1'))).toBe(true);
+    expect(h.provider.isLocalObserverBackend(cfg('gpt-x', 'http://127.0.0.1:8002/v1'))).toBe(true);
+    expect(h.provider.isLocalObserverBackend(cfg('gpt-x', 'http://192.168.1.8:8002/v1'))).toBe(true);
+    expect(h.provider.isLocalObserverBackend(cfg('gpt-x', 'https://api.openai.com/v1'))).toBe(false);
+  });
+
+  describe('an oversized field in processObservationMessage', () => {
+    const cutMarker = /<elided chars="\d+" original_size_chars="\d+" reason="oversize" \/>/;
+    const oversizedResponse = 'z'.repeat(20_000);
+
+    async function run(apiUrl: string, model = 'batch-fixture') {
+      const h = harness('1');
+      h.enqueue({ tool_response: oversizedResponse });
+      const config = { ...resolveOpenAICompatConfig('unused'), apiUrl, model };
+      const sent: string[] = [];
+      h.provider.query = mock(async (messages: Array<{ content: string }>) => {
+        sent.push(messages.at(-1)!.content);
+        return { content: '<skip_summary reason="noise" />' };
+      });
+      const compressField = spyOn(h.provider, 'compressField');
+      const m = h.first();
+      h.session.pendingAgentId = null;
+      h.session.pendingAgentType = null;
+      await h.provider.processObservationMessage(h.session, m, undefined, config, m._originalTimestamp, m.cwd);
+      return { compressField, sent };
+    }
+
+    it('cuts the field and never makes a condense call on a local endpoint', async () => {
+      const { compressField, sent } = await run('http://127.0.0.1:8002/v1');
+      expect(compressField).toHaveBeenCalledTimes(0);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatch(cutMarker);
+    });
+
+    it('cuts the field and never makes a condense call for a local/ model on a hosted-looking URL', async () => {
+      const { compressField, sent } = await run('https://router.example.com/v1', 'local/memory');
+      expect(compressField).toHaveBeenCalledTimes(0);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatch(cutMarker);
+    });
+
+    it('still condenses with a model call on a hosted endpoint', async () => {
+      const { compressField, sent } = await run('https://api.openai.com/v1');
+      expect(compressField).toHaveBeenCalledTimes(1);
+      expect(sent).toHaveLength(2);
+      expect(sent[0]).toContain('z'.repeat(1000));
+      expect(sent[1]).not.toMatch(cutMarker);
+    });
+  });
 
   it('does not truncate a first event whose wrapper exceeds the batching budget', () => {
     const h = harness('4', 10_000); h.enqueue({ cwd: 'long-directory/'.repeat(1000) }); h.enqueue();

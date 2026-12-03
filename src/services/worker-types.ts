@@ -43,6 +43,12 @@ export interface ActiveSession {
    */
   observerAuth?: ClaudeCredential;
   /**
+   * The latest Claude generator talks to a local backend (a `local/` model or a
+   * local base URL), so an oversized field is cut deterministically instead of
+   * condensed by an extra model call. Fixed at spawn like observerAuth.
+   */
+  observerBackendLocal?: boolean;
+  /**
    * The credential admission runs this session on while the primary one's
    * quota breaker holds (CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD), else null.
    * Cleared on every normal admission, so a recovered primary is used again.
