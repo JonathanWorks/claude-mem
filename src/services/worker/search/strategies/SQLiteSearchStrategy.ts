@@ -9,10 +9,14 @@ import {
   UserPromptSearchResult
 } from '../types.js';
 import { SessionSearch } from '../../../sqlite/SessionSearch.js';
+import type { BoundedPromptSearch } from '../BoundedPromptSearch.js';
 import { logger } from '../../../../utils/logger.js';
 
 export class SQLiteSearchStrategy {
-  constructor(private sessionSearch: SessionSearch) {}
+  constructor(
+    private sessionSearch: SessionSearch,
+    private promptSearch: BoundedPromptSearch | null = null
+  ) {}
 
   private emptyResult(strategy: 'sqlite'): StrategySearchResult {
     return {
@@ -58,7 +62,7 @@ export class SQLiteSearchStrategy {
     const obsOptions = searchObservations ? { ...baseOptions, type: obsType, concepts, files } : null;
 
     try {
-      return this.executeSqliteSearch(query, obsOptions, searchSessions, searchPrompts, baseOptions);
+      return await this.executeSqliteSearch(query, obsOptions, searchSessions, searchPrompts, baseOptions);
     } catch (error) {
       const errorObj = error instanceof Error ? error : new Error(String(error));
       logger.error('WORKER', 'SQLiteSearchStrategy: Search failed', {}, errorObj);
@@ -66,13 +70,13 @@ export class SQLiteSearchStrategy {
     }
   }
 
-  private executeSqliteSearch(
+  private async executeSqliteSearch(
     query: string | undefined,
     obsOptions: Record<string, any> | null,
     searchSessions: boolean,
     searchPrompts: boolean,
     baseOptions: Record<string, any>
-  ): StrategySearchResult {
+  ): Promise<StrategySearchResult> {
     let observations: ObservationSearchResult[] = [];
     let sessions: SessionSummarySearchResult[] = [];
     let prompts: UserPromptSearchResult[] = [];
@@ -83,14 +87,23 @@ export class SQLiteSearchStrategy {
     if (searchSessions) {
       sessions = this.sessionSearch.searchSessions(query, baseOptions);
     }
+    let promptsIncomplete = false;
     if (searchPrompts) {
-      prompts = this.sessionSearch.searchUserPrompts(query, baseOptions);
+      // Only a query makes the prompt search a table scan; the filter-only walk is an index read.
+      if (query && this.promptSearch) {
+        const bounded = await this.promptSearch.search(query, baseOptions);
+        prompts = bounded.prompts;
+        promptsIncomplete = bounded.incomplete;
+      } else {
+        prompts = this.sessionSearch.searchUserPrompts(query, baseOptions);
+      }
     }
 
     return {
       results: { observations, sessions, prompts },
       usedChroma: false,
-      strategy: 'sqlite'
+      strategy: 'sqlite',
+      ...(promptsIncomplete ? { promptsIncomplete: true } : {})
     };
   }
 

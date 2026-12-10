@@ -139,7 +139,8 @@ import { TranscriptWatcher } from './transcripts/watcher.js';
 import { runMemoryCommand } from './memory/cli.js';
 import { SyncApply } from './sync/SyncApply.js';
 import { ContextCacheService } from './worker/ContextCacheService.js';
-import { getContextReadWorker, closeContextReadWorker } from './context/ContextReadWorkerClient.js';
+import { getContextReadWorker, closeContextReadWorker, ContextReadWorkerClient } from './context/ContextReadWorkerClient.js';
+import { BoundedPromptSearch } from './worker/search/BoundedPromptSearch.js';
 import { emitContextInvalidation } from '../shared/context-invalidation.js';
 import { SyncClient } from './sync/SyncClient.js';
 
@@ -305,6 +306,7 @@ export class WorkerService implements WorkerRef {
 
   private searchRoutes: SearchRoutes | null = null;
   private workViewRoutes: WorkViewRoutes | null = null;
+  private promptSearch: BoundedPromptSearch | null = null;
 
   private chromaMcpManager: ChromaMcpManager | null = null;
   private transcriptWatcher: TranscriptWatcher | null = null;
@@ -906,6 +908,8 @@ export class WorkerService implements WorkerRef {
       }
       const searchRecencyWindowMs = parsedRecencyWindowMs ?? SEARCH_CONSTANTS.RECENCY_WINDOW_MS;
       const contextReader = getContextReadWorker();
+      // A reader thread of its own: a slow prompt scan must never queue context renders or other searches.
+      this.promptSearch = new BoundedPromptSearch(new ContextReadWorkerClient());
       const searchManager = new SearchManager(
         this.dbManager.getSessionSearch(),
         this.dbManager.getSessionStore(),
@@ -913,7 +917,8 @@ export class WorkerService implements WorkerRef {
         formattingService,
         timelineService,
         searchRecencyWindowMs,
-        contextReader
+        contextReader,
+        this.promptSearch
       );
       // Precomputed SessionStart context (liveness plan, Phase 6): the route
       // records each live render, the service re-renders on writes.
@@ -1222,6 +1227,8 @@ export class WorkerService implements WorkerRef {
       beforeGracefulShutdown: async () => {
         this.workViewRoutes?.close();
         this.workViewRoutes = null;
+        await this.promptSearch?.close();
+        this.promptSearch = null;
         this.stopPendingSessionResume();
         this.hookSpoolDrainer.stop();
         // Stop the idle monitor before the drain: its own trigger has
