@@ -76,6 +76,7 @@ import {
 } from './infrastructure/ProcessManager.js';
 import { runOneTimeV12_4_3Cleanup } from './infrastructure/CleanupV12_4_3.js';
 import { scheduleOneTimeFtsBloatReclaim } from './infrastructure/FtsMaintenance.js';
+import { schedulePromptRepeatCleanupThenIndex } from './infrastructure/PromptRepeatCleanup.js';
 import { reclaimGhostListeningPort, startWorkerHeartbeat } from '../shared/port-reclaim.js';
 import {
   isPortInUse,
@@ -307,6 +308,7 @@ export class WorkerService implements WorkerRef {
   private searchRoutes: SearchRoutes | null = null;
   private workViewRoutes: WorkViewRoutes | null = null;
   private promptSearch: BoundedPromptSearch | null = null;
+  private promptRepeatCleanup: { cancel(): void } | null = null;
 
   private chromaMcpManager: ChromaMcpManager | null = null;
   private transcriptWatcher: TranscriptWatcher | null = null;
@@ -836,6 +838,17 @@ export class WorkerService implements WorkerRef {
       // on an unref'd timer so startup and health checks never wait for it.
       scheduleOneTimeFtsBloatReclaim(this.dbManager.getConnection());
 
+      // One-time, deferred and bounded (BRW-SODBY9): delete same-session repeated prompts through
+      // the sync and Chroma delete paths, then build the trigram prompt-search index. Refuses
+      // without a recent backup of claude-mem.db and retries on a slow chain.
+      const backupManager = this.dbManager.getBackupManager();
+      this.promptRepeatCleanup = schedulePromptRepeatCleanupThenIndex({
+        db: this.dbManager.getConnection(),
+        getCloudSync: () => this.dbManager.getCloudSync(),
+        getChromaSync: () => this.dbManager.getChromaSync(),
+        requestSnapshot: backupManager ? () => backupManager.runNow() : undefined,
+      });
+
       // Worktree adoption stays fire-and-forget (#2122) — init never awaits
       // it — but it is kicked only after dbManager.initialize() and the
       // one-time cleanup above have finished: adoption writes through its own
@@ -1229,6 +1242,8 @@ export class WorkerService implements WorkerRef {
         this.workViewRoutes = null;
         await this.promptSearch?.close();
         this.promptSearch = null;
+        this.promptRepeatCleanup?.cancel();
+        this.promptRepeatCleanup = null;
         this.stopPendingSessionResume();
         this.hookSpoolDrainer.stop();
         // Stop the idle monitor before the drain: its own trigger has

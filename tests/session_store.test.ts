@@ -68,6 +68,32 @@ describe('SessionStore', () => {
     expect(duplicate?.prompt_text.length).toBe(MAX_STORED_PROMPT_CHARS);
   });
 
+  it('should tell apart prompts that share their clamped text when finding a duplicate', () => {
+    const contentSessionId = 'clamped-alike-duplicate-session-store';
+    const longPrompt = (tail: string): string => 'q'.repeat(MAX_STORED_PROMPT_CHARS + 500) + tail;
+    store.createSDKSession(contentSessionId, 'test-project', 'initial prompt');
+    const promptId = store.saveUserPrompt(contentSessionId, 1, longPrompt('-one'));
+
+    expect(store.findRecentDuplicateUserPrompt(contentSessionId, longPrompt('-two'), 10_000)).toBeUndefined();
+    expect(store.findRecentDuplicateUserPrompt(contentSessionId, longPrompt('-one'), 10_000)?.id).toBe(promptId);
+  });
+
+  it('should never match a row saved without a hash (a hashed row is a different identity)', () => {
+    const contentSessionId = 'legacy-duplicate-session-store';
+    const sessionDbId = store.createSDKSession(contentSessionId, 'test-project', 'initial prompt');
+    const insertLegacy = (promptNumber: number, text: string): number => Number(store.db.prepare(`
+      INSERT INTO user_prompts (session_db_id, content_session_id, prompt_number, prompt_text, created_at, created_at_epoch)
+      VALUES (?, ?, ?, ?, '2026-01-01T00:00:00.000Z', ?)
+    `).run(sessionDbId, contentSessionId, promptNumber, text, Date.now()).lastInsertRowid);
+
+    insertLegacy(1, 'legacy retry');
+    expect(store.findRecentDuplicateUserPrompt(contentSessionId, 'legacy retry', 10_000)).toBeUndefined();
+
+    const longPrompt = 'q'.repeat(MAX_STORED_PROMPT_CHARS + 500);
+    insertLegacy(2, `${longPrompt.slice(0, MAX_STORED_PROMPT_CHARS - 1)}…`);
+    expect(store.findRecentDuplicateUserPrompt(contentSessionId, `${longPrompt}-x`, 10_000)).toBeUndefined();
+  });
+
   it('should hide only older duplicate prompts from paginated prompt results', () => {
     const contentSessionId = 'paginated-duplicate-session-store';
     store.createSDKSession(contentSessionId, 'test-project', 'initial prompt');

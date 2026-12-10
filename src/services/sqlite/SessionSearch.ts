@@ -24,6 +24,10 @@ import {
 } from './connection.js';
 import { projectScopeSql, scopedProjects } from './project-read-keys.js';
 import { pageMatchingRows } from './stream-rows.js';
+import { isPromptTrigramIndexComplete } from '../infrastructure/PromptSearchIndex.js';
+
+/** FTS5's trigram tokenizer cannot match fewer characters than one trigram. */
+const PROMPT_TRIGRAM_MIN_QUERY_CHARS = 3;
 
 /**
  * Code-point ranges of the scripts FTS5's unicode61 tokenizer cannot segment: Thai and Lao,
@@ -90,6 +94,58 @@ export const SESSION_SUMMARIES_FTS_TRIGGERS_SQL = `
     VALUES('delete', old.id, old.request, old.investigated, old.learned, old.completed, old.next_steps, old.notes);
     INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps, notes)
     VALUES (new.id, new.request, new.investigated, new.learned, new.completed, new.next_steps, new.notes);
+  END;
+`;
+
+/**
+ * v69 trigram index over user_prompts.prompt_text (external content), so a substring search
+ * of three or more characters is answered from an index instead of a scan of every prompt.
+ * `user_prompts_trigram_state.indexed_through` is the build cursor: the index holds exactly the
+ * rows with id <= that value, and every trigger only touches rows inside that range (an FTS5
+ * 'delete' for a rowid that was never indexed corrupts the index). The update trigger is scoped
+ * `merged` is set once the build's final FTS5 merge ran to the end, so a stop or crash between the
+ * cursor's completion and that merge leaves the merge to be resumed. The update trigger is scoped
+ * to prompt_text and to a real text change: SyncApply writes prompt_text on every revision, and
+ * an unscoped trigger is the v54 bloat (#2793).
+ */
+export const PROMPT_TRIGRAM_TABLE_SQL = `
+  CREATE VIRTUAL TABLE IF NOT EXISTS user_prompts_trigram USING fts5(
+    prompt_text, content='user_prompts', content_rowid='id', tokenize='trigram'
+  );
+
+  CREATE TABLE IF NOT EXISTS user_prompts_trigram_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    indexed_through INTEGER NOT NULL,
+    merged INTEGER NOT NULL DEFAULT 0
+  );
+
+  INSERT OR IGNORE INTO user_prompts_trigram_state (id, indexed_through) VALUES (1, 0);
+`;
+
+export const PROMPT_TRIGRAM_TRIGGER_NAMES = [
+  'user_prompts_trigram_ai',
+  'user_prompts_trigram_ad',
+  'user_prompts_trigram_au',
+];
+
+export const PROMPT_TRIGRAM_TRIGGERS_SQL = `
+  CREATE TRIGGER IF NOT EXISTS user_prompts_trigram_ai AFTER INSERT ON user_prompts
+  WHEN new.id <= (SELECT indexed_through FROM user_prompts_trigram_state WHERE id = 1) BEGIN
+    INSERT INTO user_prompts_trigram(rowid, prompt_text) VALUES (new.id, new.prompt_text);
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS user_prompts_trigram_ad AFTER DELETE ON user_prompts
+  WHEN old.id <= (SELECT indexed_through FROM user_prompts_trigram_state WHERE id = 1) BEGIN
+    INSERT INTO user_prompts_trigram(user_prompts_trigram, rowid, prompt_text)
+    VALUES('delete', old.id, old.prompt_text);
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS user_prompts_trigram_au AFTER UPDATE OF prompt_text ON user_prompts
+  WHEN old.prompt_text IS NOT new.prompt_text
+    AND old.id <= (SELECT indexed_through FROM user_prompts_trigram_state WHERE id = 1) BEGIN
+    INSERT INTO user_prompts_trigram(user_prompts_trigram, rowid, prompt_text)
+    VALUES('delete', old.id, old.prompt_text);
+    INSERT INTO user_prompts_trigram(rowid, prompt_text) VALUES (new.id, new.prompt_text);
   END;
 `;
 
@@ -1192,14 +1248,28 @@ export class SessionSearch {
       return this.db.prepare(sql).all(...params) as UserPromptSearchResult[];
     }
 
+    // The trigram index (v69) only narrows the candidates: it folds Unicode case where LIKE folds
+    // ASCII only, and ignores LIKE's ESCAPE, so its matches are a superset. The LIKE below stays
+    // the final predicate, which keeps substring semantics and escaping exactly as before.
+    const useTrigramIndex = [...query].length >= PROMPT_TRIGRAM_MIN_QUERY_CHARS
+      && isPromptTrigramIndexComplete(this.db);
     const escapedQuery = query.replace(/[\\%_]/g, '\\$&');
     baseConditions.push("up.prompt_text LIKE ? ESCAPE '\\'");
     params.push(`%${escapedQuery}%`);
+    if (useTrigramIndex) {
+      baseConditions.push('user_prompts_trigram MATCH ?');
+      params.push(`"${query.replace(/"/g, '""')}"`);
+    }
 
     const whereClause = `WHERE ${baseConditions.join(' AND ')}`;
     const orderClause = orderBy === 'date_asc'
       ? 'ORDER BY up.created_at_epoch ASC, up.id ASC'
       : 'ORDER BY up.created_at_epoch DESC, up.id DESC';
+
+    // CROSS JOIN pins the planner to start from the index, not from created_at.
+    const fromClause = useTrigramIndex
+      ? 'user_prompts_trigram CROSS JOIN user_prompts up ON up.id = user_prompts_trigram.rowid'
+      : 'user_prompts up';
 
     const sql = `
       SELECT
@@ -1207,7 +1277,7 @@ export class SessionSearch {
         s.project,
         s.memory_session_id,
         COALESCE(NULLIF(s.platform_source, ''), '${DEFAULT_PLATFORM_SOURCE}') as platform_source
-      FROM user_prompts up
+      FROM ${fromClause}
       JOIN sdk_sessions s ON up.session_db_id = s.id
       ${whereClause}
       ${orderClause}

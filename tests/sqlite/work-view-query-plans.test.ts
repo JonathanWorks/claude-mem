@@ -79,10 +79,10 @@ describe('work view query plans', () => {
   it('adds idx_tool_uses_name_created without a schema version, so an older worker still opens the database', () => {
     const index = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_tool_uses_name_created'").get() as { sql: string } | null;
     expect(index?.sql).toContain('tool_uses(tool_name, created_at_epoch)');
-    expect(LATEST_SCHEMA_VERSION).toBe(68);
+    expect(LATEST_SCHEMA_VERSION).toBe(69);
     const newest = db.prepare('SELECT MAX(version) AS version FROM schema_versions').get() as { version: number };
-    expect(newest.version).toBe(68);
-    expect(db.prepare('SELECT 1 FROM schema_versions WHERE version = 69').get()).toBeNull();
+    expect(newest.version).toBe(69);
+    expect(db.prepare('SELECT 1 FROM schema_versions WHERE version = 70').get()).toBeNull();
   });
 
   for (const analyzed of [false, true]) {

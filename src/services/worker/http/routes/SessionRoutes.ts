@@ -20,7 +20,7 @@ import type { WorkerService } from '../../../worker-service.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { SessionEventBroadcaster } from '../../events/SessionEventBroadcaster.js';
 import { PrivacyCheckValidator } from '../../validation/PrivacyCheckValidator.js';
-import { MEDIA_PROMPT_PLACEHOLDER } from '../../../sqlite/prompt-storage.js';
+import { MEDIA_PROMPT_PLACEHOLDER, promptIdentityHash } from '../../../sqlite/prompt-storage.js';
 import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH, ensureObserverSessionsDir } from '../../../../shared/paths.js';
 import { getProjectContext, isProjectKeySource } from '../../../../utils/project-name.js';
@@ -845,6 +845,9 @@ export class SessionRoutes extends BaseRouteHandler {
     }
 
     let prompt = rawPrompt || MEDIA_PROMPT_PLACEHOLDER;
+    // The prompt as received, before the HTTP truncation below: the one input both the native and
+    // the repeat identity are taken from, so a prompt cut at the cap is not mistaken for its prefix.
+    const identityPromptText = prompt;
 
     const promptByteLength = Buffer.byteLength(prompt, 'utf8');
     if (promptByteLength > MAX_USER_PROMPT_BYTES) {
@@ -925,6 +928,8 @@ export class SessionRoutes extends BaseRouteHandler {
     }
 
     const nativePromptId = req.body.nativePromptId as string | undefined;
+    // Hash of the whole prompt as received: the identity both the retry guard and the repeat rule use.
+    const identityHash = promptIdentityHash(identityPromptText);
     const normalizedSdkPrompt = cleanedPrompt.startsWith('/') ? cleanedPrompt.substring(1) : cleanedPrompt;
     // A native slash-only ask is still a real turn. Keep its cleaned text
     // when SDK normalization would erase it; legacy normalization is unchanged.
@@ -932,7 +937,7 @@ export class SessionRoutes extends BaseRouteHandler {
     let nativeAnchor: { id: number; promptNumber: number; duplicate: boolean } | undefined;
     if (nativePromptId) {
       try {
-        nativeAnchor = store.saveNativeUserPrompt(contentSessionId, sessionDbId, nativePromptId, cleanedPrompt, rawPrompt || MEDIA_PROMPT_PLACEHOLDER);
+        nativeAnchor = store.saveNativeUserPrompt(contentSessionId, sessionDbId, nativePromptId, cleanedPrompt, identityPromptText);
       } catch (error) {
         if (error instanceof Error && error.message === 'Native prompt identity was reused with different text') {
           res.status(409).json({ error: error.message });
@@ -946,7 +951,7 @@ export class SessionRoutes extends BaseRouteHandler {
     // intentional repeated prompts without delaying the user's next turn.
     const duplicatePrompt = nativeAnchor
       ? (nativeAnchor.duplicate ? { id: nativeAnchor.id, prompt_number: nativeAnchor.promptNumber } : undefined)
-      : store.findRecentDuplicateUserPrompt(contentSessionId, cleanedPrompt, USER_PROMPT_DEDUPE_WINDOW_MS, sessionDbId);
+      : store.findRecentDuplicateUserPrompt(contentSessionId, cleanedPrompt, USER_PROMPT_DEDUPE_WINDOW_MS, sessionDbId, identityHash);
 
     // A newer public submission reopens coverage even if its text reuses a row.
     // The recorder rejects missing/old timestamps and preserves newer boundaries.
@@ -993,12 +998,26 @@ export class SessionRoutes extends BaseRouteHandler {
     // (#2373). Only this route reopens at all: the observation and summarize
     // routes can carry trailing traffic from the turn that just ended, where
     // 'completed' is the truth.
+    //
+    // A prompt that repeats the one just before it (no other user prompt in between, at any
+    // time gap: an AGENT WATCH cron, a "continue" loop) is not stored again. The turn reuses the
+    // earlier row and its prompt number, so its observations attach to the prompt they answer.
+    // "Repeats" means the whole text is identical (hash), never the clamped stored text, and a
+    // media placeholder never repeats (see findRepeatOfPreviousUserPrompt). Native-id clients keep distinct ids as distinct turns.
     let savedUserPromptId: number;
+    let repeatedPrompt = false;
     if (nativeAnchor) {
       savedUserPromptId = nativeAnchor.id;
     } else {
       store.reopenCompletedSession(sessionDbId);
-      savedUserPromptId = store.saveUserPrompt(contentSessionId, promptNumber, cleanedPrompt, sessionDbId);
+      const repeat = store.findRepeatOfPreviousUserPrompt(sessionDbId, cleanedPrompt, undefined, identityHash);
+      if (repeat) {
+        repeatedPrompt = true;
+        savedUserPromptId = repeat.id;
+        promptNumber = repeat.prompt_number;
+      } else {
+        savedUserPromptId = store.saveUserPrompt(contentSessionId, promptNumber, cleanedPrompt, sessionDbId, undefined, identityHash);
+      }
     }
 
     recordWorkStatePrompt(store.db, telemetryAttribution, savedUserPromptId);
@@ -1006,7 +1025,7 @@ export class SessionRoutes extends BaseRouteHandler {
     // Fire-and-forget cloud sync nudge, beside the write itself so every
     // saved prompt nudges — including cursor sessions, which skip the
     // non-cursor branch below entirely.
-    this.dbManager.getCloudSync()?.notify();
+    if (!repeatedPrompt) this.dbManager.getCloudSync()?.notify();
 
     const contextInjected = this.sessionManager.getSession(sessionDbId) !== undefined;
 
@@ -1020,8 +1039,9 @@ export class SessionRoutes extends BaseRouteHandler {
       const session = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
 
       // The row this request saved, by id. A newest-by-timestamp lookup can
-      // return a neighbouring turn saved in the same millisecond.
-      const savedUserPrompt = store.getUserPromptById(savedUserPromptId);
+      // return a neighbouring turn saved in the same millisecond. A repeated
+      // prompt saved nothing: viewers and Chroma already have its row.
+      const savedUserPrompt = repeatedPrompt ? undefined : store.getUserPromptById(savedUserPromptId);
 
       if (savedUserPrompt) {
         this.eventBroadcaster.broadcastNewPrompt({
@@ -1081,7 +1101,8 @@ export class SessionRoutes extends BaseRouteHandler {
         store.getPromptNumberFromUserPrompts(contentSessionId, sessionDbId) === promptNumber
         && (this.sessionManager.getSession(sessionDbId)?.lastPromptNumber ?? promptNumber) === promptNumber } : {}),
       contextInjected,
-      status: 'initialized'
+      status: 'initialized',
+      ...(repeatedPrompt ? { repeated: true } : {})
     });
   });
 

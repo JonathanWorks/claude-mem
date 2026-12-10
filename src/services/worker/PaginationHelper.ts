@@ -3,6 +3,7 @@ import type { SQLQueryBindings } from 'bun:sqlite';
 import { DatabaseManager } from './DatabaseManager.js';
 import { logger } from '../../utils/logger.js';
 import { OBSERVER_SESSIONS_PROJECT } from '../../shared/paths.js';
+import { samePromptSql } from '../sqlite/prompt-storage.js';
 import { USER_PROMPT_DEDUPE_WINDOW_MS } from '../../shared/user-prompts.js';
 import type { PaginatedResult, Observation, Summary, UserPrompt } from '../worker-types.js';
 
@@ -222,7 +223,7 @@ export class PaginationHelper {
         WHERE up.native_prompt_id IS NULL
           AND duplicate.native_prompt_id IS NULL
           AND duplicate.session_db_id = up.session_db_id
-          AND duplicate.prompt_text = up.prompt_text
+          AND ${samePromptSql('duplicate', 'up')}
           AND (
             duplicate.created_at_epoch > up.created_at_epoch
             OR (

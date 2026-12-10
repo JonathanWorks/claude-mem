@@ -1,7 +1,7 @@
 import { emitContextInvalidation } from '../../shared/context-invalidation.js';
 import type { Database, SQLQueryBindings, Statement } from 'bun:sqlite';
 import { instrumentOrOpen } from './open-database.js';
-import { createHash, randomUUID } from 'crypto';
+import { randomUUID } from 'crypto';
 import { DATA_DIR, DB_PATH, ensureDir, OBSERVER_SESSIONS_PROJECT, USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { logger } from '../../utils/logger.js';
 import type { ProjectKeySource } from '../../utils/project-name.js';
@@ -61,11 +61,16 @@ import {
 import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource, sortPlatformSources } from '../../shared/platform-source.js';
 import { isSubagentEvent } from '../../shared/subagent-predicate.js';
 import { findRecentDuplicateUserPrompt as findRecentDuplicateUserPromptRecord } from './prompts/get.js';
-import { normalizeStoredPromptText, MEDIA_PROMPT_PLACEHOLDER } from './prompt-storage.js';
-import { stripMemoryTags } from '../../utils/tag-stripping.js';
+import { normalizeStoredPromptText, promptIdentityHash, samePromptSql, INCOMING_PROMPT_ROW_SQL, MEDIA_PROMPT_PLACEHOLDER } from './prompt-storage.js';
 import { applySqliteConnectionPragmas, assertSchemaWriterCompatible, claimSchemaWriter, LATEST_SCHEMA_VERSION } from './connection.js';
 import { streamRows } from './stream-rows.js';
-import { OBSERVATIONS_FTS_TRIGGERS_SQL, SESSION_SUMMARIES_FTS_TRIGGERS_SQL } from './SessionSearch.js';
+import {
+  OBSERVATIONS_FTS_TRIGGERS_SQL,
+  PROMPT_TRIGRAM_TABLE_SQL,
+  PROMPT_TRIGRAM_TRIGGERS_SQL,
+  PROMPT_TRIGRAM_TRIGGER_NAMES,
+  SESSION_SUMMARIES_FTS_TRIGGERS_SQL,
+} from './SessionSearch.js';
 import {
   assertCanonicalDecimal,
   incrementCanonicalDecimal,
@@ -323,6 +328,7 @@ export class SessionStore {
     this.ensureMergedIntoProjectCoveringIndexes();
     this.ensureNativePromptIdentity();
     this.ensureObservationFileIndex();
+    this.ensurePromptTrigramIndex();
   }
 
   /**
@@ -349,6 +355,76 @@ export class SessionStore {
       this.db.prepare('INSERT INTO schema_versions (version, applied_at) VALUES (?, ?)')
         .run(68, new Date().toISOString());
     }).immediate();
+  }
+
+  /**
+   * v69: a trigram FTS5 index over user_prompts.prompt_text, plus the queue that carries Chroma
+   * cleanup ids across a restart. The migration only creates the empty index and its
+   * cursor-guarded triggers; PromptSearchIndex fills it in bounded steps off the startup path,
+   * after the repeated-prompt cleanup. Introspection-driven like v51-v54: any missing trigger
+   * (a user_prompts rebuild drops them) means rows changed unseen, so the index is emptied and
+   * the cursor rewound for a fresh bounded build. Search reads the index only once the cursor
+   * is complete. Hosts whose SQLite lacks FTS5 or the trigram tokenizer record v69 without the
+   * index and keep the LIKE scan.
+   */
+  private ensurePromptTrigramIndex(): void {
+    this.db.run(`CREATE TABLE IF NOT EXISTS chroma_row_cleanup_pending (
+      doc_type TEXT NOT NULL,
+      sqlite_id INTEGER NOT NULL,
+      PRIMARY KEY (doc_type, sqlite_id)
+    ) WITHOUT ROWID`);
+
+    const recordVersion = (): void => {
+      this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)')
+        .run(69, new Date().toISOString());
+    };
+
+    if (!this.isTrigramTokenizerAvailable()) {
+      logger.warn('DB', 'FTS5 trigram tokenizer unavailable; prompt search stays on the LIKE scan');
+      recordVersion();
+      return;
+    }
+
+    this.db.transaction(() => {
+      const objectNames = new Set((this.db.query(
+        `SELECT name FROM sqlite_master WHERE name IN ('user_prompts_trigram', 'user_prompts_trigram_state', ${
+          PROMPT_TRIGRAM_TRIGGER_NAMES.map(name => `'${name}'`).join(', ')})`
+      ).all() as { name: string }[]).map(row => row.name));
+      const complete = objectNames.has('user_prompts_trigram') && objectNames.has('user_prompts_trigram_state')
+        && PROMPT_TRIGRAM_TRIGGER_NAMES.every(name => objectNames.has(name));
+      const indexExisted = objectNames.has('user_prompts_trigram');
+
+      // A state table made before the merge flag existed: add it (0 = merge still to run).
+      if (objectNames.has('user_prompts_trigram_state')) {
+        const stateColumns = this.db.query('PRAGMA table_info(user_prompts_trigram_state)').all() as TableColumnInfo[];
+        if (!stateColumns.some(column => column.name === 'merged')) {
+          this.db.run('ALTER TABLE user_prompts_trigram_state ADD COLUMN merged INTEGER NOT NULL DEFAULT 0');
+        }
+      }
+
+      if (!complete) {
+        for (const name of PROMPT_TRIGRAM_TRIGGER_NAMES) this.db.run(`DROP TRIGGER IF EXISTS ${name}`);
+        this.db.run(PROMPT_TRIGRAM_TABLE_SQL);
+        this.db.run('UPDATE user_prompts_trigram_state SET indexed_through = 0, merged = 0 WHERE id = 1');
+        if (indexExisted) {
+          this.db.run("INSERT INTO user_prompts_trigram(user_prompts_trigram) VALUES('delete-all')");
+          logger.warn('DB', 'Prompt trigram index was missing triggers; emptied it for a fresh bounded rebuild');
+        }
+        this.db.run(PROMPT_TRIGRAM_TRIGGERS_SQL);
+      }
+      recordVersion();
+    }).immediate();
+  }
+
+  /** Probe in the temp schema, which also works when the main schema is read-only. */
+  private isTrigramTokenizerAvailable(): boolean {
+    try {
+      this.db.run("CREATE VIRTUAL TABLE temp.cm_trigram_probe USING fts5(x, tokenize='trigram')");
+      this.db.run('DROP TABLE temp.cm_trigram_probe');
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Record the file paths an observation touches so by-file lookup is an index seek. */
@@ -3075,14 +3151,16 @@ export class SessionStore {
     contentSessionId: string,
     promptText: string,
     windowMs: number,
-    sessionDbId?: number
+    sessionDbId?: number,
+    identityHash: string = promptIdentityHash(promptText)
   ): LatestPromptResult | undefined {
     return findRecentDuplicateUserPromptRecord(
       this.db,
       contentSessionId,
       normalizeStoredPromptText(promptText),
       windowMs,
-      this.resolvePromptSessionDbId(contentSessionId, sessionDbId) ?? undefined
+      this.resolvePromptSessionDbId(contentSessionId, sessionDbId) ?? undefined,
+      identityHash
     );
   }
 
@@ -3610,6 +3688,48 @@ export class SessionStore {
     return result.count;
   }
 
+  /**
+   * The previous prompt of a session when `promptText` repeats it exactly: the same full text
+   * with no other user prompt in between. This is the capture rule that stops a repeated prompt
+   * (an AGENT WATCH cron firing, a "continue" loop) from being stored once per turn. Anything
+   * different in between makes the text a genuine re-send, which is stored as usual.
+   *
+   * "Previous" is the latest prompt by time (created_at_epoch, then id), never by prompt_number:
+   * a transcript import numbers an old prompt MAX+1 while keeping its old timestamp. With
+   * `beforeEpoch` it is the latest prompt strictly before that moment (transcript import, which
+   * reads old turns).
+   *
+   * "Exactly" means the whole cleaned text, compared by hash: the stored text is clamped, so two
+   * different long prompts can store alike. `identityHash` is that hash of the prompt as it was
+   * received, before any truncation at the HTTP boundary (default: of `promptText` itself), so a
+   * caller that clamps the text it passes still compares the full text. A row without a hash (saved before hashes were kept)
+   * is compared by stored text only when that text was not clamped (`samePromptSql` holds the one
+   * identity rule). An empty or media-placeholder prompt is never a repeat: it says nothing about
+   * what was sent.
+   */
+  findRepeatOfPreviousUserPrompt(
+    sessionDbId: number,
+    promptText: string,
+    beforeEpoch?: number,
+    identityHash: string = promptIdentityHash(promptText),
+  ): { id: number; prompt_number: number } | undefined {
+    const storedText = normalizeStoredPromptText(promptText);
+    if (!storedText || storedText === MEDIA_PROMPT_PLACEHOLDER) return undefined;
+    const epochClause = beforeEpoch !== undefined ? 'AND created_at_epoch < ?' : '';
+    const params: Array<number | string> = beforeEpoch !== undefined ? [sessionDbId, beforeEpoch] : [sessionDbId];
+    params.push(identityHash, storedText);
+    return (this.db.prepare(`
+      SELECT previous.id, previous.prompt_number
+      FROM (
+        SELECT id, prompt_number, prompt_text, native_prompt_hash FROM user_prompts
+        WHERE session_db_id = ? ${epochClause}
+        ORDER BY created_at_epoch DESC, id DESC LIMIT 1
+      ) previous
+      CROSS JOIN ${INCOMING_PROMPT_ROW_SQL} incoming
+      WHERE ${samePromptSql('previous', 'incoming')}
+    `).get(...params) as { id: number; prompt_number: number } | null) ?? undefined;
+  }
+
   getLatestPromptTextFromUserPrompts(contentSessionId: string, sessionDbId?: number): string | null {
     const resolvedSessionDbId = this.resolvePromptSessionDbId(contentSessionId, sessionDbId);
     const whereClause = resolvedSessionDbId !== null ? 'session_db_id = ?' : 'content_session_id = ?';
@@ -3764,7 +3884,8 @@ export class SessionStore {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
-    const result = stmt.run(resolvedSessionDbId, contentSessionId, promptNumber, storedPromptText, now.toISOString(), nowEpoch, nativePromptId ?? null, nativePromptHash ?? null);
+    // The hash of the whole text is kept for every row (the stored text is clamped); the repeat rule reads it.
+    const result = stmt.run(resolvedSessionDbId, contentSessionId, promptNumber, storedPromptText, now.toISOString(), nowEpoch, nativePromptId ?? null, nativePromptHash ?? promptIdentityHash(promptText));
     return result.lastInsertRowid as number;
   }
 
@@ -3782,7 +3903,7 @@ export class SessionStore {
     const text = normalizeStoredPromptText(promptText);
     // Compare the entire cleaned ask, before storage/HTTP truncation. Equal
     // 4,000-character previews must not hide different bodies on a stale retry.
-    const promptHash = createHash('sha256').update(stripMemoryTags(identityPromptText).trim()).digest('hex');
+    const promptHash = promptIdentityHash(identityPromptText);
     return this.db.transaction(() => {
       const existing = this.db.prepare(`SELECT id, prompt_number, native_prompt_hash FROM user_prompts
         WHERE session_db_id = ? AND native_prompt_id = ?`).get(sessionDbId, nativePromptId) as
@@ -3809,8 +3930,10 @@ export class SessionStore {
    * - a hook-recorded row carries no native key, so it is matched by session,
    *   stored text (or one of `hookTextVariants`, e.g. a slash command's short
    *   form) and the nearest time within `hookMatchWindowMs`. Each hook row is
-   *   claimed by one transcript prompt at most (`claimedHookRowIds`), so a
-   *   prompt typed twice is still two prompts.
+   *   claimed by one transcript prompt at most (`claimedHookRowIds`).
+   * A prompt that repeats the prompt right before it stores nothing, as at
+   * hook capture (findRepeatOfPreviousUserPrompt): re-importing after the
+   * repeated-prompt cleanup must not bring the repeats back.
    * A prompt that is entirely private stores nothing.
    */
   importTranscriptUserPrompt(prompt: {
@@ -3845,6 +3968,10 @@ export class SessionStore {
         VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'completed')`)
         .run(prompt.contentSessionId, prompt.project, platformSource, text, at, prompt.createdAtEpoch, at, prompt.createdAtEpoch);
       sessionDbId = Number(inserted.lastInsertRowid);
+    }
+    // The same text as the prompt just before it is already stored (the repeat rule, as at hook capture).
+    if (session && this.findRepeatOfPreviousUserPrompt(sessionDbId, prompt.promptText, prompt.createdAtEpoch)) {
+      return { reason: 'already-imported' };
     }
     const result = this.saveNativeUserPrompt(prompt.contentSessionId, sessionDbId, `transcript:${prompt.nativePromptId}`,
       prompt.promptText, prompt.promptText, { createdAtEpoch: prompt.createdAtEpoch, reopenSession: false });

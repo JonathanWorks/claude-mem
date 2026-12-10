@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
+  mergeFtsTableInBoundedSteps,
   reclaimFtsBloatInBoundedSteps,
   scheduleOneTimeFtsBloatReclaim,
 } from '../../../src/services/infrastructure/FtsMaintenance.js';
@@ -82,6 +83,26 @@ describe('FTS bloat reclaim', () => {
     expect(ftsBlockBytes(db)).toBeLessThan(bytesBefore);
     const hits = db.query(`SELECT rowid FROM observations_fts WHERE observations_fts MATCH 'row123'`).all();
     expect(hits).toHaveLength(1);
+  });
+
+  it('leaves the prompt trigram index to its own build: it is not in the reclaim list', async () => {
+    db = new Database(join(tempDir, 'fts.db'));
+    seedBloatedObservationsFts(db);
+    db.run('CREATE TABLE user_prompts (id INTEGER PRIMARY KEY, prompt_text TEXT)');
+    db.run(`CREATE VIRTUAL TABLE user_prompts_trigram USING fts5(prompt_text, content='user_prompts', content_rowid='id', tokenize='trigram')`);
+
+    const results = await reclaimFtsBloatInBoundedSteps(db, { pagesPerMergeStep: 8, pauseBetweenMergeStepsMs: 0 });
+
+    expect(results.map(result => result.table)).toEqual(['observations_fts']);
+  });
+
+  it('merges a named table in bounded steps and stops on request', async () => {
+    db = new Database(join(tempDir, 'fts.db'));
+    seedBloatedObservationsFts(db);
+
+    expect(await mergeFtsTableInBoundedSteps(db, 'observations_fts', { shouldStop: () => true })).toBe(0);
+    const steps = await mergeFtsTableInBoundedSteps(db, 'observations_fts', { pagesPerMergeStep: 8, pauseBetweenMergeStepsMs: 0 });
+    expect(steps).toBeGreaterThan(1);
   });
 
   it('skips a database without the FTS tables', async () => {

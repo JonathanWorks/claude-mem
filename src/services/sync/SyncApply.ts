@@ -186,6 +186,13 @@ import {
   incrementCanonicalDecimal,
 } from './CanonicalContent.js';
 import { parseStringListField } from './string-list-field.js';
+import { CHROMA_DOC_TYPES, type DeletableKind } from './content-row-delete.js';
+import {
+  drainChromaRowCleanup,
+  hasPendingChromaCleanup,
+  queueChromaRowCleanup,
+  type ChromaRowDeleter,
+} from './chroma-row-cleanup.js';
 
 /** sync_state key: replaySetAsideWorkState has run on this database. */
 const WORK_STATE_REPLAY_MARKER = 'work_state_set_aside_replayed';
@@ -276,6 +283,8 @@ export interface ChromaSyncLike {
     platformSource?: string,
     loadCurrent?: () => StoredUserPrompt | undefined
   ): Promise<void>;
+  /** Removes every Chroma document of one replica row after a tombstone deleted it. */
+  deleteRowDocuments?(docType: string, sqliteId: number): Promise<number>;
 }
 
 export interface SyncApplyOptions {
@@ -334,6 +343,12 @@ function invalidOp(op: SyncOp, message: string): SyncApplyInvalidOpError {
   return new SyncApplyInvalidOpError(`SyncApply: invalid op seq=${op.seq} kind=${op.kind} origin=${op.origin_device}/${op.origin_id}: ${message}`);
 }
 
+/** The writer-key kind (observation, summary, prompt) of a Chroma doc_type. */
+function chromaWriterKind(docType: string): string {
+  const kind = (Object.keys(CHROMA_DOC_TYPES) as DeletableKind[]).find(key => CHROMA_DOC_TYPES[key] === docType);
+  return kind ?? docType;
+}
+
 /** A violated constraint depends on local rows, so a later retry can succeed. */
 function isConstraintViolation(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
@@ -376,6 +391,8 @@ export class SyncApply {
   private readonly chromaSync: ChromaSyncLike | null;
   private readonly now: () => number;
   private readonly chromaWrites = new Map<string, Promise<void>>();
+  private chromaCleanupDraining = false;
+  private chromaCleanupRequested = false;
 
   constructor(db: Database, options: SyncApplyOptions) {
     if (!options.deviceId) {
@@ -622,6 +639,8 @@ export class SyncApply {
       });
     }
 
+    this.requestChromaCleanupDrain();
+
     return result;
   }
 
@@ -848,9 +867,16 @@ export class SyncApply {
           : op.kind === 'work_state'
             ? 'work_state_entries'
             : 'user_prompts';
+      // The replica's local id, read before the row is gone: its Chroma documents are keyed by it.
+      const chromaKind = op.kind === 'observation' || op.kind === 'summary' || op.kind === 'prompt' ? op.kind : null;
+      const replica = !chromaKind ? undefined : this.db.prepare(
+        `SELECT id FROM ${table} WHERE origin_device_id = ? AND origin_local_id = ?`
+      ).get(op.origin_device, op.origin_id) as { id: number } | undefined;
       this.db.prepare(
         `DELETE FROM ${table} WHERE origin_device_id = ? AND origin_local_id = ?`
       ).run(op.origin_device, op.origin_id);
+      // Queued in this savepoint, so the id commits (or rolls back) with the delete itself.
+      if (replica && chromaKind) queueChromaRowCleanup(this.db, CHROMA_DOC_TYPES[chromaKind], replica.id);
       outcome = 'applied';
     } else {
       outcome = this.applyRowOp(op, chromaJobs);
@@ -871,6 +897,43 @@ export class SyncApply {
       op.operation_sha256, op.deleted === true ? 1 : 0, this.now(),
     );
     return outcome;
+  }
+
+  /**
+   * Drain the durable Chroma cleanup queue (tombstoned replica rows), after commit and never
+   * awaited. Single flight: a request that arrives mid-drain makes the running drain read the
+   * queue again. A pass that cleaned nothing (Chroma down) stops; the ids stay queued for the
+   * next pull or the scheduled cleanup pass. Each delete runs on the row's own writer key, so a
+   * write forwarded earlier in the same pull lands before it.
+   */
+  private requestChromaCleanupDrain(): void {
+    const chroma = this.chromaSync;
+    if (!chroma?.deleteRowDocuments) return;
+    if (this.chromaCleanupDraining) {
+      this.chromaCleanupRequested = true;
+      return;
+    }
+    if (!hasPendingChromaCleanup(this.db)) return;
+    const deleteRowDocuments = chroma.deleteRowDocuments.bind(chroma);
+    const deleter: ChromaRowDeleter = {
+      deleteRowDocuments: (docType, sqliteId) => this.enqueueChromaWrite(
+        `${chromaWriterKind(docType)}:${sqliteId}`,
+        async () => { await deleteRowDocuments(docType, sqliteId); },
+      ),
+    };
+    this.chromaCleanupDraining = true;
+    void (async () => {
+      try {
+        do {
+          this.chromaCleanupRequested = false;
+          if (await drainChromaRowCleanup(this.db, deleter) === 0) break;
+        } while (this.chromaCleanupRequested);
+      } catch (error) {
+        logger.warn('SYNC_APPLY', 'Chroma cleanup of tombstoned rows stopped; ids stay queued for the next pass', {}, error instanceof Error ? error : new Error(String(error)));
+      } finally {
+        this.chromaCleanupDraining = false;
+      }
+    })();
   }
 
   private applyRowOp(op: SyncOp, chromaJobs: ChromaJob[]): 'applied' | 'stale' {

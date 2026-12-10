@@ -123,7 +123,7 @@ describe('setup scan endpoints', () => {
     expect(percents).toEqual([...percents].sort((left, right) => left - right));
 
     const state = await (await fetch(`${origin}/api/setup/scan`)).json();
-    expect(state).toMatchObject({ phase: 'done', done: true, percent: 100, added: 13 });
+    expect(state).toMatchObject({ phase: 'done', done: true, percent: 100, added: 12 });
     expect(state.agents.map((agent: any) => [agent.id, agent.label, agent.detected, agent.prompts, agent.fromMemory, agent.fromTranscripts])).toEqual([
       ['claude-code', 'Claude Code', true, 5, 0, 5],
       ['codex', 'Codex', true, 1, 0, 1],

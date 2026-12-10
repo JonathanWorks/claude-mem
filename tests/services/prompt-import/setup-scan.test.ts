@@ -69,7 +69,7 @@ describe('setup prompt scan', () => {
     scan.start();
     const state = await scan.finished();
 
-    expect(state).toMatchObject({ phase: 'done', done: true, percent: 100, added: 13, error: null, skippedSources: 0 });
+    expect(state).toMatchObject({ phase: 'done', done: true, percent: 100, added: 12, error: null, skippedSources: 0 });
     expect(counts(state)).toEqual({
       'claude-code': { prompts: 5, fromMemory: 0, fromTranscripts: 5 },
       codex: { prompts: 1, fromMemory: 0, fromTranscripts: 1 },
@@ -81,7 +81,7 @@ describe('setup prompt scan', () => {
     expect(events.filter(event => event.done).every(event => event.phase === 'done')).toBe(true);
 
     // Stored with the transcript's own time, under a finished session, with the transcript's key.
-    expect(promptRows(CLAUDE_SESSION).map(row => row.prompt_text)).toEqual(['make the scan screen show each agent', '/claude-mem:do PLAN.md', 'continue', 'continue', 'ship it']);
+    expect(promptRows(CLAUDE_SESSION).map(row => row.prompt_text)).toEqual(['make the scan screen show each agent', '/claude-mem:do PLAN.md', 'continue', 'ship it']); // the second consecutive "continue" repeats the prompt before it, so it is not stored again
     expect(promptRows(CLAUDE_SESSION)[0]).toMatchObject({ created_at_epoch: Date.parse('2026-10-01T10:01:00.000Z'), native_prompt_id: 'transcript:u-typed-1' });
     const session = store.db.prepare(`SELECT status, platform_source, project FROM sdk_sessions WHERE content_session_id = ?`).get('codex-interactive-1');
     expect(session).toEqual({ status: 'completed', platform_source: 'codex', project: 'beta' });
@@ -90,14 +90,14 @@ describe('setup prompt scan', () => {
     const again = await scan.finished();
     expect(again.added).toBe(0);
     expect(counts(again)).toEqual(counts(state));
-    expect((store.db.prepare('SELECT COUNT(*) AS n FROM user_prompts').get() as { n: number }).n).toBe(13);
+    expect((store.db.prepare('SELECT COUNT(*) AS n FROM user_prompts').get() as { n: number }).n).toBe(12);
   });
 
   it('upgrade: prompts the hooks already recorded are matched, never stored twice, and counted as from memory', async () => {
     hookRecorded('claude', CLAUDE_SESSION, 'alpha', 'make the scan screen show each agent', '2026-10-01T10:01:02.000Z');
     hookRecorded('claude', CLAUDE_SESSION, 'alpha', 'Reply with ok', '2026-10-01T10:03:00.500Z'); // headless turn: not typed by the owner
     hookRecorded('claude', CLAUDE_SESSION, 'alpha', '/do PLAN.md', '2026-10-01T10:10:00.030Z'); // the hook's short command form
-    hookRecorded('claude', CLAUDE_SESSION, 'alpha', 'continue', '2026-10-01T10:20:01.000Z'); // only the first of two "continue"s
+    hookRecorded('claude', CLAUDE_SESSION, 'alpha', 'continue', '2026-10-01T10:20:01.000Z'); // the transcript's second "continue" repeats it and is not stored again
     hookRecorded('claude', 'session-older-than-its-transcript', 'alpha', 'plan the funnel', '2026-10-05T09:00:00.000Z');
     hookRecorded('codex', 'codex-interactive-1', 'beta', 'fix the flaky test in beta', '2026-10-02T10:01:00.010Z');
 
@@ -105,7 +105,7 @@ describe('setup prompt scan', () => {
     scan.start();
     const state = await scan.finished();
 
-    expect(state.added).toBe(9);
+    expect(state.added).toBe(8);
     expect(counts(state)).toEqual({
       'claude-code': { prompts: 6, fromMemory: 4, fromTranscripts: 2 },
       codex: { prompts: 1, fromMemory: 1, fromTranscripts: 0 },
@@ -118,7 +118,6 @@ describe('setup prompt scan', () => {
       ['Reply with ok', null],
       ['/do PLAN.md', null],
       ['continue', null],
-      ['continue', 'transcript:u-continue-2'],
       ['ship it', 'transcript:u-blocks'],
     ]);
     expect(promptRows('codex-interactive-1')).toHaveLength(1);
@@ -127,7 +126,7 @@ describe('setup prompt scan', () => {
     const again = await scan.finished();
     expect(again.added).toBe(0);
     expect(counts(again)).toEqual(counts(state));
-    expect(promptRows(CLAUDE_SESSION)).toHaveLength(6);
+    expect(promptRows(CLAUDE_SESSION)).toHaveLength(5);
   });
 
   it('extraction also reads typed prompts whose transcripts are gone, without repeating matched ones', async () => {

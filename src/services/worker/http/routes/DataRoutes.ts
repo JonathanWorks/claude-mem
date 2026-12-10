@@ -22,19 +22,18 @@ import { getObservationsByFilePath } from '../../../sqlite/observations/get.js';
 import { getFirstObservationCreatedAt } from '../../../sqlite/observations/recent.js';
 import { getParkedSlotWaiterCount } from '../../../../supervisor/process-registry.js';
 import { getUptimeSeconds } from '../../../../shared/uptime.js';
-import { assertCanonicalDecimal, type ContentKind } from '../../../sync/CanonicalContent.js';
+import { assertCanonicalDecimal } from '../../../sync/CanonicalContent.js';
+import {
+  CHROMA_DOC_TYPES,
+  checkContentRowDeletable,
+  commitContentRowDelete,
+  type DeletableKind,
+} from '../../../sync/content-row-delete.js';
 import type { CloudSync } from '../../../sync/CloudSync.js';
 import { emitContextInvalidation } from '../../../../shared/context-invalidation.js';
 import { projectReadKeysFor } from '../../search/project-where-filter.js';
 
-// Chroma doc_type per content kind. Observation and summary id spaces overlap,
-// so the delete-route cleanup must be scoped by doc_type, not sqlite_id alone.
-type IndexedRowKind = Exclude<ContentKind, 'work_state'>;
-const CHROMA_DOC_TYPES: Record<IndexedRowKind, string> = {
-  observation: 'observation',
-  summary: 'session_summary',
-  prompt: 'user_prompt',
-};
+type IndexedRowKind = DeletableKind;
 
 const integerArrayLike = z.preprocess((value) => {
   if (Array.isArray(value)) return value;
@@ -438,48 +437,6 @@ export class DataRoutes extends BaseRouteHandler {
     this.deleteSyncedContent(req, res, 'prompt', 'user_prompts');
   });
 
-  /** Pure safety check: can this row be deleted right now without stranding a replica? No mutation. */
-  private assertRowDeletable(
-    cloudSync: CloudSync | null,
-    store: ReturnType<DatabaseManager['getSessionStore']>,
-    kind: ContentKind,
-    originLocalId: string,
-  ): { ok: true } | { ok: false; status: number; error: string } {
-    if (cloudSync?.isConfigured()) {
-      if (!cloudSync.status().deviceId) {
-        return { ok: false, status: 503, error: 'cloud sync identity unavailable; refusing an unreplicated delete' };
-      }
-      return { ok: true };
-    }
-    // A row with an acknowledged entity head must never be silently deleted
-    // while its sync identity is unavailable: that would strand replicas.
-    const acknowledged = store.db.prepare(`
-      SELECT 1 AS found FROM sync_entity_heads
-      WHERE kind = ? AND origin_local_id = ? LIMIT 1
-    `).get(kind, originLocalId) as { found: number } | undefined;
-    if (acknowledged) {
-      return { ok: false, status: 503, error: 'cloud sync unavailable; refusing an unreplicated delete' };
-    }
-    return { ok: true };
-  }
-
-  /** Mutation only — caller must have already called assertRowDeletable for this row. */
-  private commitRowDelete(
-    cloudSync: CloudSync | null,
-    store: ReturnType<DatabaseManager['getSessionStore']>,
-    kind: ContentKind,
-    table: 'observations' | 'session_summaries' | 'user_prompts',
-    originLocalId: string,
-  ): string | null {
-    if (cloudSync?.isConfigured()) {
-      return cloudSync.queueDelete(kind, originLocalId);
-    }
-    store.db.prepare(
-      `DELETE FROM ${table} WHERE id = ? AND origin_device_id IS NULL`
-    ).run(originLocalId);
-    return null;
-  }
-
   /**
    * Rows are committed gone — drop their fragments from the vector index too
    * (#4805). Backfill only walks SQLite rows, so nothing else would reclaim
@@ -527,13 +484,13 @@ export class DataRoutes extends BaseRouteHandler {
     }
 
     const cloudSync = this.dbManager.getCloudSync();
-    const check = this.assertRowDeletable(cloudSync, store, kind, originLocalId);
+    const check = checkContentRowDeletable(store.db, cloudSync, kind, originLocalId);
     if (!check.ok) {
       res.status(check.status).json({ error: check.error });
       return;
     }
 
-    const entityRev = this.commitRowDelete(cloudSync, store, kind, table, originLocalId);
+    const entityRev = commitContentRowDelete(store.db, cloudSync, kind, table, originLocalId);
 
     this.scheduleChromaRowCleanup([{ kind, id: originLocalId }]);
     emitContextInvalidation('all', `delete-${kind}`, 'removal');
@@ -691,7 +648,7 @@ export class DataRoutes extends BaseRouteHandler {
 
     // Pre-flight: validate every row can be safely deleted BEFORE mutating any of them.
     for (const row of childRows) {
-      const check = this.assertRowDeletable(cloudSync, store, row.kind, row.id);
+      const check = checkContentRowDeletable(store.db, cloudSync, row.kind, row.id);
       if (!check.ok) {
         res.status(check.status).json({ error: check.error });
         return;
@@ -704,7 +661,7 @@ export class DataRoutes extends BaseRouteHandler {
     // and row delete instead of leaving a half-deleted session.
     store.db.transaction(() => {
       for (const row of childRows) {
-        this.commitRowDelete(cloudSync, store, row.kind, row.table, row.id);
+        commitContentRowDelete(store.db, cloudSync, row.kind, row.table, row.id);
         if (row.kind === 'observation') deletedCounts.observations++;
         else if (row.kind === 'summary') deletedCounts.summaries++;
         else deletedCounts.prompts++;

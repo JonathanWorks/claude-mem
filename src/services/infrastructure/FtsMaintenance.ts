@@ -14,8 +14,13 @@ import { logger } from '../../utils/logger.js';
 const RECLAIM_MARKER_FILENAME = '.fts-bloat-reclaim-started';
 
 // Constant identifiers (never user input), so interpolating them into the statements below
-// is not dynamic SQL.
+// is not dynamic SQL. user_prompts_trigram is deliberately absent: the one-time reclaim is
+// skipped on every host that already ran it and, on a fresh install, runs before the index has
+// content. PromptSearchIndex merges that index once, at the end of its own build.
 const RECLAIMABLE_FTS_TABLES = ['observations_fts', 'session_summaries_fts'] as const;
+
+/** An FTS5 table `mergeFtsTableInBoundedSteps` may merge (constant identifiers only). */
+export type MergeableFtsTable = typeof RECLAIMABLE_FTS_TABLES[number] | 'user_prompts_trigram';
 
 const DEFAULT_START_DELAY_MS = 60_000;
 // Roughly this many pages are written per merge step (FTS5 'merge' command). Measured at
@@ -28,6 +33,13 @@ export interface FtsBloatReclaimOptions {
   startDelayMs?: number;
   pagesPerMergeStep?: number;
   pauseBetweenMergeStepsMs?: number;
+}
+
+export interface FtsMergeOptions {
+  pagesPerMergeStep?: number;
+  pauseBetweenMergeStepsMs?: number;
+  /** Polled before each step; true stops the merge (merge steps done so far are committed and valid). */
+  shouldStop?: () => boolean;
 }
 
 export interface FtsTableReclaimResult {
@@ -51,32 +63,40 @@ function pauseWithoutHoldingTheProcess(milliseconds: number): Promise<void> {
 }
 
 /**
- * Merge each FTS index's b-trees in bounded steps (SQLite FTS5 'merge' command): the first
+ * Merge one FTS index's b-trees in bounded steps (SQLite FTS5 'merge' command): the first
  * step passes a negative page count, which starts a full merge; later steps pass a positive
  * count, which runs that merge to completion even if new rows arrive meanwhile. A step that
  * changes fewer than two rows (sqlite total_changes) means there is nothing left to merge.
- * The event loop gets a pause between steps so requests keep being served.
+ * The event loop gets a pause between steps so requests keep being served. Returns the steps run.
  */
+export async function mergeFtsTableInBoundedSteps(
+  db: Database,
+  table: MergeableFtsTable,
+  options: FtsMergeOptions = {}
+): Promise<number> {
+  const pagesPerMergeStep = options.pagesPerMergeStep ?? DEFAULT_PAGES_PER_MERGE_STEP;
+  const pauseBetweenMergeStepsMs = options.pauseBetweenMergeStepsMs ?? DEFAULT_PAUSE_BETWEEN_MERGE_STEPS_MS;
+  const mergeStep = db.prepare(`INSERT INTO ${table}(${table}, rank) VALUES('merge', ?)`);
+  let mergeSteps = 0;
+  while (!options.shouldStop?.()) {
+    const changesBefore = totalChanges(db);
+    mergeStep.run(mergeSteps === 0 ? -pagesPerMergeStep : pagesPerMergeStep);
+    mergeSteps += 1;
+    if (totalChanges(db) - changesBefore < 2) break;
+    await pauseWithoutHoldingTheProcess(pauseBetweenMergeStepsMs);
+  }
+  return mergeSteps;
+}
+
+/** Merge each reclaimable FTS index (see mergeFtsTableInBoundedSteps). */
 export async function reclaimFtsBloatInBoundedSteps(
   db: Database,
   options: FtsBloatReclaimOptions = {}
 ): Promise<FtsTableReclaimResult[]> {
-  const pagesPerMergeStep = options.pagesPerMergeStep ?? DEFAULT_PAGES_PER_MERGE_STEP;
-  const pauseBetweenMergeStepsMs = options.pauseBetweenMergeStepsMs ?? DEFAULT_PAUSE_BETWEEN_MERGE_STEPS_MS;
   const results: FtsTableReclaimResult[] = [];
-
   for (const table of RECLAIMABLE_FTS_TABLES) {
     if (!ftsTableExists(db, table)) continue;
-    const mergeStep = db.prepare(`INSERT INTO ${table}(${table}, rank) VALUES('merge', ?)`);
-    let mergeSteps = 0;
-    while (true) {
-      const changesBefore = totalChanges(db);
-      mergeStep.run(mergeSteps === 0 ? -pagesPerMergeStep : pagesPerMergeStep);
-      mergeSteps += 1;
-      if (totalChanges(db) - changesBefore < 2) break;
-      await pauseWithoutHoldingTheProcess(pauseBetweenMergeStepsMs);
-    }
-    results.push({ table, mergeSteps });
+    results.push({ table, mergeSteps: await mergeFtsTableInBoundedSteps(db, table, options) });
   }
 
   logger.info('SYSTEM', 'FTS bloat reclaim finished', { tables: results });
