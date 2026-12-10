@@ -4,6 +4,7 @@ import { ChromaSync } from '../../sync/ChromaSync.js';
 
 import { ChromaSearchStrategy } from './strategies/ChromaSearchStrategy.js';
 import { SQLiteSearchStrategy } from './strategies/SQLiteSearchStrategy.js';
+import type { BoundedPromptSearch } from './BoundedPromptSearch.js';
 import { HybridSearchStrategy } from './strategies/HybridSearchStrategy.js';
 
 import type {
@@ -81,9 +82,10 @@ export class SearchOrchestrator {
      * Chroma strategy; corpus builds bypass it per request via
      * `ignoreDefaultRecencyWindow`.
      */
-    private defaultRecencyWindowMs: number = SEARCH_CONSTANTS.RECENCY_WINDOW_MS
+    private defaultRecencyWindowMs: number = SEARCH_CONSTANTS.RECENCY_WINDOW_MS,
+    promptSearch: BoundedPromptSearch | null = null
   ) {
-    this.sqliteStrategy = new SQLiteSearchStrategy(sessionSearch);
+    this.sqliteStrategy = new SQLiteSearchStrategy(sessionSearch, promptSearch);
 
     if (chromaSync) {
       this.chromaStrategy = new ChromaSearchStrategy(chromaSync, sessionStore, defaultRecencyWindowMs);
@@ -188,6 +190,7 @@ export class SearchOrchestrator {
 
     const mergedResults: SearchResults = { ...chromaResult.results };
     let supplemented = false;
+    let promptsIncomplete = false;
     for (const category of refillCategories) {
       const semanticRows = chromaResult.results[category];
       // Empty categories keep the existing all-history fallback. A partial
@@ -196,6 +199,7 @@ export class SearchOrchestrator {
         && !options.ignoreDefaultRecencyWindow && this.defaultRecencyWindowMs > 0
         ? { start: Date.now() - this.defaultRecencyWindowMs } : options.dateRange;
       const sqliteResult = await this.sqliteStrategy.search({ ...options, dateRange, searchType: category });
+      if (sqliteResult.promptsIncomplete) promptsIncomplete = true;
       if (sqliteResult.results[category].length > 0) {
         if (semanticRows.length === 0) {
           copyCategory(mergedResults, sqliteResult.results, category);
@@ -216,9 +220,10 @@ export class SearchOrchestrator {
       }
     }
 
+    const flag = promptsIncomplete ? { promptsIncomplete: true } : {};
     return supplemented
-      ? { results: mergedResults, usedChroma: true, strategy: 'hybrid' }
-      : chromaResult;
+      ? { results: mergedResults, usedChroma: true, strategy: 'hybrid', ...flag }
+      : (promptsIncomplete ? { ...chromaResult, ...flag } : chromaResult);
   }
 
   async findByFile(filePath: string, args: any): Promise<{

@@ -23,6 +23,7 @@ import { assertSearchHasQueryOrFilter } from './search/SearchOrchestrator.js';
 import { isCategoryRequested } from './search/types.js';
 import { ResultFormatter } from './search/ResultFormatter.js';
 import { ChromaUnavailableError } from './search/errors.js';
+import type { BoundedPromptSearch } from './search/BoundedPromptSearch.js';
 import { buildProjectWhereFilter, projectReadKeysFor } from './search/project-where-filter.js';
 
 /**
@@ -37,6 +38,8 @@ export interface SearchTelemetryEnvelope {
   chroma_available?: boolean;
   fallback_reason?: 'none' | 'chroma_connection' | 'chroma_error' | 'chroma_not_initialized' | 'chroma_zero_results';
 }
+
+const PROMPTS_INCOMPLETE_NOTE = 'Prompt search incomplete (timed out/busy); prompt matches omitted.';
 
 export class SearchManager {
   private orchestrator: SearchOrchestrator;
@@ -54,14 +57,28 @@ export class SearchManager {
      * An explicit `dateRange` on a request always wins over it.
      */
     private searchRecencyWindowMs: number = SEARCH_CONSTANTS.RECENCY_WINDOW_MS,
-    private contextReader: ContextReadWorkerClient | null = null
+    private contextReader: ContextReadWorkerClient | null = null,
+    private promptSearch: BoundedPromptSearch | null = null
   ) {
     this.orchestrator = new SearchOrchestrator(
       sessionSearch,
       sessionStore,
       chromaSync,
-      searchRecencyWindowMs
+      searchRecencyWindowMs,
+      promptSearch
     );
+  }
+
+  /** Query prompt search: bounded off-thread when the gate exists, else the reader or the main-thread store. */
+  private async searchPromptsBounded(query: string, options: any): Promise<{ prompts: UserPromptSearchResult[]; incomplete: boolean }> {
+    if (this.promptSearch) {
+      const bounded = await this.promptSearch.search(query, options);
+      return { prompts: bounded.prompts, incomplete: bounded.incomplete };
+    }
+    const prompts = this.contextReader
+      ? await this.contextReader.searchUserPrompts(query, options)
+      : this.sessionSearch.searchUserPrompts(query, options);
+    return { prompts, incomplete: false };
   }
 
   getOrchestrator(): SearchOrchestrator {
@@ -406,8 +423,14 @@ export class SearchManager {
     observationOptions: any,
     options: any,
     scope: { searchObservations: boolean; searchSessions: boolean; searchPrompts: boolean }
-  ): Promise<SearchResults> {
+  ): Promise<SearchResults & { promptsIncomplete?: boolean }> {
     const limit = options.limit || SEARCH_CONSTANTS.DEFAULT_LIMIT;
+    let promptsIncomplete = false;
+    const keywordPrompts = async (): Promise<UserPromptSearchResult[]> => {
+      const found = await this.searchPromptsBounded(query, { ...options, orderBy: dateOrder, limit });
+      promptsIncomplete = found.incomplete;
+      return found.prompts;
+    };
     const byDate = (a: { id: number; created_at_epoch: number }, b: { id: number; created_at_epoch: number }) =>
       dateOrder === 'date_desc'
         ? b.created_at_epoch - a.created_at_epoch || b.id - a.id
@@ -432,10 +455,9 @@ export class SearchManager {
             : this.sessionSearch.searchSessions(query, { ...options, orderBy: dateOrder, limit }))
         : chromaResults.sessions,
       prompts: scope.searchPrompts
-        ? mergeByDate(chromaResults.prompts, this.contextReader
-            ? await this.contextReader.searchUserPrompts(query, { ...options, orderBy: dateOrder, limit })
-            : this.sessionSearch.searchUserPrompts(query, { ...options, orderBy: dateOrder, limit }))
+        ? mergeByDate(chromaResults.prompts, await keywordPrompts())
         : chromaResults.prompts,
+      ...(promptsIncomplete ? { promptsIncomplete: true } : {}),
     };
   }
 
@@ -456,6 +478,7 @@ export class SearchManager {
     let prompts: UserPromptSearchResult[] = [];
     let chromaFailed = false;
     let chromaSupplementStrategy: StrategySearchResult['strategy'] = 'chroma';
+    let promptsIncomplete = false;
     let chromaFailureReason: { message: string; isConnectionError: boolean } | null = null;
 
     // `type` historically doubles as a document-category selector
@@ -538,6 +561,7 @@ export class SearchManager {
           chromaResult
         );
         ({ observations, sessions, prompts } = supplemented.results);
+        if (supplemented.promptsIncomplete) promptsIncomplete = true;
         chromaSupplementStrategy = supplemented.strategy;
       } catch (chromaError) {
         const errorObject = chromaError instanceof Error ? chromaError : new Error(String(chromaError));
@@ -562,9 +586,9 @@ export class SearchManager {
               : this.sessionSearch.searchSessions(query, options);
           }
           if (searchPrompts) {
-            prompts = this.contextReader
-              ? await this.contextReader.searchUserPrompts(query, options)
-              : this.sessionSearch.searchUserPrompts(query, options);
+            const found = await this.searchPromptsBounded(query, options);
+            prompts = found.prompts;
+            if (found.incomplete) promptsIncomplete = true;
           }
         } catch (ftsError) {
           const ftsErrorObject = ftsError instanceof Error ? ftsError : new Error(String(ftsError));
@@ -573,14 +597,16 @@ export class SearchManager {
       }
 
       if (!chromaFailed && (options.orderBy === 'date_desc' || options.orderBy === 'date_asc')) {
-        ({ observations, sessions, prompts } = await this.mergeKeywordMatchesByDate(
+        const merged = await this.mergeKeywordMatchesByDate(
           query,
           options.orderBy,
           { observations, sessions, prompts },
           { ...candidateOptions, type: effectiveObsType, concepts, files },
           candidateOptions,
           { searchObservations, searchSessions, searchPrompts }
-        ));
+        );
+        ({ observations, sessions, prompts } = merged);
+        if (merged.promptsIncomplete) promptsIncomplete = true;
       }
 
       if (!chromaFailed) {
@@ -605,9 +631,9 @@ export class SearchManager {
             : this.sessionSearch.searchSessions(query, options);
         }
         if (searchPrompts) {
-          prompts = this.contextReader
-            ? await this.contextReader.searchUserPrompts(query, options)
-            : this.sessionSearch.searchUserPrompts(query, options);
+          const found = await this.searchPromptsBounded(query, options);
+          prompts = found.prompts;
+          if (found.incomplete) promptsIncomplete = true;
         }
       } catch (ftsError) {
         const errorObject = ftsError instanceof Error ? ftsError : new Error(String(ftsError));
@@ -662,23 +688,26 @@ export class SearchManager {
         sessions,
         prompts,
         totalResults,
-        query: query || ''
+        query: query || '',
+        ...(promptsIncomplete ? { promptsIncomplete: true } : {})
       };
     }
+
+    const incompleteNote = promptsIncomplete ? PROMPTS_INCOMPLETE_NOTE : '';
 
     if (totalResults === 0) {
       if (chromaFailureReason !== null) {
         return {
           content: [{
             type: 'text' as const,
-            text: ResultFormatter.formatChromaFailureMessage(chromaFailureReason)
+            text: `${ResultFormatter.formatChromaFailureMessage(chromaFailureReason)}${incompleteNote ? `\n\n${incompleteNote}` : ''}`
           }]
         };
       }
       return {
         content: [{
           type: 'text' as const,
-          text: `No results found matching "${query}"`
+          text: `No results found matching "${query}"${incompleteNote ? `\n\n${incompleteNote}` : ''}`
         }]
       };
     }
@@ -772,6 +801,8 @@ export class SearchManager {
         lines.push('');
       }
     }
+
+    if (incompleteNote) lines.push(incompleteNote);
 
     return {
       content: [{

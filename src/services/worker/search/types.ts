@@ -113,6 +113,8 @@ export interface StrategySearchResult {
   strategy: SearchStrategyHint;
   /** The bounded semantic prefix was insufficient; keyword hits may fill its remaining slots. */
   semanticBudgetReached?: boolean;
+  /** The prompt substring scan missed its deadline or was busy: prompt matches were omitted, not absent. */
+  promptsIncomplete?: boolean;
 }
 
 export interface CombinedResult {
