@@ -4902,6 +4902,18 @@ export class SessionStore {
     this.db.run("INSERT INTO observations_fts(observations_fts) VALUES('rebuild')");
   }
 
+  /** Rows in a session with exactly this (already normalized) prompt text since sinceEpoch. */
+  countRecentIdenticalPrompts(contentSessionId: string, promptText: string, sinceEpoch: number): number {
+    const row = this.db.prepare(
+      'SELECT COUNT(*) AS n FROM user_prompts WHERE content_session_id = ? AND created_at_epoch >= ? AND prompt_text = ?'
+    ).get(contentSessionId, sinceEpoch, promptText) as { n: number };
+    return row.n;
+  }
+
+  // prompt_text writers audited for the 4000-char cap: saveUserPrompt (capped),
+  // saveNativeUserPrompt (via saveUserPrompt), table-rebuild copy (existing rows),
+  // and this import (capped below). SyncApply writers are excluded on purpose:
+  // replica fidelity, one row must match its origin byte for byte.
   importUserPrompt(prompt: {
     session_db_id?: number | null;
     content_session_id: string;
@@ -4963,7 +4975,9 @@ export class SessionStore {
       sessionDbId,
       prompt.content_session_id,
       prompt.prompt_number,
-      coerceBindValue(prompt.prompt_text),
+      typeof prompt.prompt_text === 'string'
+        ? normalizeStoredPromptText(prompt.prompt_text)
+        : coerceBindValue(prompt.prompt_text),
       prompt.created_at,
       prompt.created_at_epoch,
       prompt.native_prompt_id ?? null,

@@ -1,4 +1,4 @@
-import { describe, expect, it, setSystemTime } from 'bun:test';
+import { describe, expect, it, setSystemTime, spyOn } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +7,8 @@ import { SessionStore } from '../../../../src/services/sqlite/SessionStore.js';
 import { SessionRoutes } from '../../../../src/services/worker/http/routes/SessionRoutes.js';
 import { SessionManager } from '../../../../src/services/worker/SessionManager.js';
 import { setIngestContext } from '../../../../src/services/worker/http/shared.js';
+import { logger } from '../../../../src/utils/logger.js';
+import { promptFloodGuard } from '../../../../src/services/sqlite/prompt-storage.js';
 
 async function createRealSessionFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'cmem-native-http-'));
@@ -47,6 +49,7 @@ async function createRealSessionFixture() {
     });
     return { status: response.status, body: await response.json() as any };
   };
+  const url = 'http://127.0.0.1:' + address.port + '/api/sessions';
   const init = (nativePromptId: string, prompt: string) => post('init', {
     contentSessionId: 'recovery-session', project: 'fixture', platformSource: 'hermes', nativePromptId, prompt,
   });
@@ -58,7 +61,7 @@ async function createRealSessionFixture() {
     contentSessionId: 'recovery-session', platformSource: 'hermes', last_assistant_message: 'Real second-turn summary', cwd: dir,
   });
   return {
-    store, manager, starts, init, observe, summarize,
+    store, manager, starts, init, observe, summarize, url,
     close: async () => {
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
       store.close(); rmSync(dir, { recursive: true, force: true });
@@ -342,5 +345,61 @@ describe('native prompt init HTTP contract', () => {
       expect(manager.getMessageBuffer().getMessagesByIds(sid, [1, 2]).map(message => message.prompt_number))
         .toEqual([receipt.promptNumber, receipt.promptNumber]);
     } finally { await fixture.close(); }
+  });
+  describe('repeat-flood warning', () => {
+    const floodWarns = (spy: ReturnType<typeof spyOn>) =>
+      spy.mock.calls.filter(call => call[1] === 'Repeated identical prompt flood');
+
+    async function withFixture(run: (fixture: Awaited<ReturnType<typeof createRealSessionFixture>>, warn: ReturnType<typeof spyOn>) => Promise<void>) {
+      promptFloodGuard.reset();
+      const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+      const fixture = await createRealSessionFixture();
+      try { await run(fixture, warn); } finally {
+        await fixture.close(); warn.mockRestore(); promptFloodGuard.reset();
+      }
+    }
+
+    it('warns exactly once for 25 native inits with distinct ids and identical text', async () => {
+      await withFixture(async (fixture, warn) => {
+        for (let i = 0; i < 25; i++) {
+          expect((await fixture.init('flood-' + i, 'same text')).body.skipped).toBe(false);
+        }
+        expect(fixture.store.db.query('SELECT COUNT(*) AS n FROM user_prompts').get()).toEqual({ n: 25 });
+        const warns = floodWarns(warn);
+        expect(warns).toHaveLength(1);
+        expect(warns[0][2]).toMatchObject({ contentSessionId: 'recovery-session', count: 20, preview: 'same text' });
+      });
+    });
+
+    it('does not count a resent native id, which stores nothing', async () => {
+      await withFixture(async (fixture, warn) => {
+        for (let i = 0; i < 19; i++) await fixture.init('dup-' + i, 'same text');
+        for (let i = 0; i < 10; i++) {
+          expect((await fixture.init('dup-0', 'same text')).body.reason).toBe('duplicate');
+        }
+        expect(fixture.store.db.query('SELECT COUNT(*) AS n FROM user_prompts').get()).toEqual({ n: 19 });
+        expect(floodWarns(warn)).toHaveLength(0);
+        await fixture.init('dup-19', 'same text');
+        expect(floodWarns(warn)).toHaveLength(1);
+      });
+    });
+
+    it('still warns once at 20 on the legacy path, spaced beyond the retry guard', async () => {
+      await withFixture(async (fixture, warn) => {
+        let clock = Date.now();
+        try {
+          for (let i = 0; i < 25; i++) {
+            clock += 11_000;
+            setSystemTime(new Date(clock));
+            const response = await fetch(fixture.url + '/init', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ contentSessionId: 'recovery-session', project: 'fixture', platformSource: 'hermes', prompt: 'legacy same' }),
+            });
+            expect((await response.json() as any).skipped).toBe(false);
+          }
+        } finally { setSystemTime(); }
+        expect(floodWarns(warn)).toHaveLength(1);
+      });
+    });
   });
 });
