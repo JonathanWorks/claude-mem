@@ -20,7 +20,7 @@ import type { WorkerService } from '../../../worker-service.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { SessionEventBroadcaster } from '../../events/SessionEventBroadcaster.js';
 import { PrivacyCheckValidator } from '../../validation/PrivacyCheckValidator.js';
-import { MEDIA_PROMPT_PLACEHOLDER } from '../../../sqlite/prompt-storage.js';
+import { MEDIA_PROMPT_PLACEHOLDER, FLOOD_WINDOW_MS, normalizeStoredPromptText, promptFloodGuard } from '../../../sqlite/prompt-storage.js';
 import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH, ensureObserverSessionsDir } from '../../../../shared/paths.js';
 import { getProjectContext, isProjectKeySource } from '../../../../utils/project-name.js';
@@ -999,6 +999,22 @@ export class SessionRoutes extends BaseRouteHandler {
     } else {
       store.reopenCompletedSession(sessionDbId);
       savedUserPromptId = store.saveUserPrompt(contentSessionId, promptNumber, cleanedPrompt, sessionDbId);
+    }
+
+    // Both paths reach here only after inserting a new row: a native duplicate
+    // returned early above. Native IDs bypass the retry guard, so a native loop
+    // can still flood user_prompts and must be counted too.
+    try {
+      const storedText = normalizeStoredPromptText(cleanedPrompt);
+      const nowEpoch = Date.now();
+      const count = store.countRecentIdenticalPrompts(contentSessionId, storedText, nowEpoch - FLOOD_WINDOW_MS);
+      if (promptFloodGuard.shouldWarn(contentSessionId, storedText, count, nowEpoch)) {
+        logger.warn('SESSION', 'Repeated identical prompt flood', {
+          contentSessionId, count, preview: storedText.slice(0, 80),
+        });
+      }
+    } catch (error) {
+      logger.debug('SESSION', 'Prompt flood check failed', { contentSessionId, error: String(error) });
     }
 
     recordWorkStatePrompt(store.db, telemetryAttribution, savedUserPromptId);

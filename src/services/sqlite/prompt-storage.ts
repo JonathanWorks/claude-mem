@@ -22,3 +22,28 @@ export function normalizeStoredPromptText(promptText: string): string {
   });
   return `${preferredPrompt.slice(0, MAX_STORED_PROMPT_CHARS - 1)}…`;
 }
+
+export const FLOOD_WARN_THRESHOLD = 20;
+export const FLOOD_WINDOW_MS = 60 * 60 * 1000;
+
+/** Dedupes the repeat-flood warning per session+text so it fires once per window. */
+export class PromptFloodGuard {
+  private readonly expiresAt = new Map<string, number>();
+
+  shouldWarn(contentSessionId: string, storedText: string, count: number, nowEpoch: number): boolean {
+    for (const [key, expiry] of this.expiresAt) {
+      if (expiry <= nowEpoch) this.expiresAt.delete(key);
+    }
+    if (count < FLOOD_WARN_THRESHOLD) return false;
+    const key = `${contentSessionId}\u0000${storedText}`;
+    if (this.expiresAt.has(key)) return false;
+    this.expiresAt.set(key, nowEpoch + FLOOD_WINDOW_MS);
+    return true;
+  }
+
+  reset(): void {
+    this.expiresAt.clear();
+  }
+}
+
+export const promptFloodGuard = new PromptFloodGuard();
