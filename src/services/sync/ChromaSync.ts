@@ -49,6 +49,18 @@ export interface ChromaDocument {
   metadata: Record<string, string | number>;
 }
 
+export interface OrphanSweepResult {
+  docType: string;
+  /** Documents of `docType` examined (each document once). */
+  scanned: number;
+  /** Documents Chroma returned whose metadata doc_type differs from `docType`; never deleted. */
+  skippedOtherType: number;
+  orphaned: number;
+  deleted: number;
+  failed: number;
+  error?: string;
+}
+
 /**
  * Chroma doc_type → row-writer kind, mirroring the worker routes'
  * CHROMA_DOC_TYPES. Row cleanup (`deleteRowDocuments`) receives the doc_type
@@ -306,6 +318,8 @@ export class ChromaSync {
   private static readonly SELECTIVE_FILTER_MEMO_CAP = 256;
   private collectionCreation: Promise<void> | null = null;
   private readonly BATCH_SIZE = 100;
+  private static orphanSweepRunning = false;
+  private static readonly SWEEP_PAGE_SIZE = 500;
   // How many rows in a row may fail to write before a backfill run gives up
   // (#3928). Set per run in ensureBackfilled and read by runBackfillPipeline.
   private readonly MAX_CONSECUTIVE_BATCH_FAILURES = 3;
@@ -956,6 +970,127 @@ export class ChromaSync {
     } finally {
       release();
     }
+  }
+
+  /** True while a sweepOrphans run is in flight (one at a time, process-wide). */
+  public static isOrphanSweepRunning(): boolean {
+    return ChromaSync.orphanSweepRunning;
+  }
+
+  /**
+   * Delete Chroma documents of `docType` whose SQLite row no longer exists.
+   * Reclaims vectors left behind when post-delete cleanup failed or timed out
+   * (BRW-5OT5TG); backfill never reconciles toward Chroma. Pages through the
+   * collection by doc_type, asks `rowExists` which sqlite_ids survive, and
+   * deletes the rest under the same per-row writer turn deleteRowDocuments
+   * uses, re-checking existence under the lock. Any Chroma failure stops the
+   * sweep and is reported; a failed or malformed lookup deletes nothing.
+   */
+  public async sweepOrphans(
+    docType: string,
+    rowExists: (sqliteIds: number[]) => Set<number>,
+    opts: { pageSize?: number } = {},
+  ): Promise<OrphanSweepResult> {
+    if (ChromaSync.orphanSweepRunning) throw new Error('Orphan sweep already running');
+    ChromaSync.orphanSweepRunning = true;
+    const result: OrphanSweepResult = { docType, scanned: 0, skippedOtherType: 0, orphaned: 0, deleted: 0, failed: 0 };
+    const pageSize = opts.pageSize ?? ChromaSync.SWEEP_PAGE_SIZE;
+    try {
+      await this.ensureCollectionExists();
+      let offset = 0;
+      for (;;) {
+        const page = await this.fetchSweepPage(docType, pageSize, offset);
+        // Stop and offset follow the RAW page Chroma returned, never the doc_type-filtered
+        // subset: a page of other-type documents is still a full page to step past.
+        if (page.rawCount === 0) break;
+        result.scanned += page.docs.length;
+        result.skippedOtherType += page.rawCount - page.docs.length;
+        const deletedInPage = await this.deleteOrphansInPage(docType, page.docs, rowExists, result);
+        offset += page.rawCount - deletedInPage;
+      }
+    } catch (error: unknown) {
+      result.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      ChromaSync.orphanSweepRunning = false;
+    }
+    return result;
+  }
+
+  /**
+   * One raw page from Chroma: `rawCount` is how many documents it returned, `docs` the subset
+   * whose metadata doc_type matches as (documentId, sqliteId|null). Throws on a malformed reply.
+   */
+  private async fetchSweepPage(
+    docType: string,
+    limit: number,
+    offset: number,
+  ): Promise<{ rawCount: number; docs: Array<{ id: string; sqliteId: number | null }> }> {
+    const reply = await ChromaMcpManager.getInstance().callTool('chroma_get_documents', {
+      collection_name: this.collectionName,
+      where: { doc_type: docType },
+      include: ['metadatas'],
+      limit,
+      offset,
+    });
+    const response = (reply && typeof reply === 'object' ? reply : {}) as { ids?: unknown; metadatas?: unknown };
+    const { ids, metadatas } = response;
+    if (!Array.isArray(ids)
+      || !ids.every(id => typeof id === 'string' && id.length > 0)
+      || (ids.length > 0 && (!Array.isArray(metadatas) || metadatas.length !== ids.length))) {
+      throw new Error('Chroma orphan sweep lookup did not return a valid document ID list with metadatas');
+    }
+    const docs: Array<{ id: string; sqliteId: number | null }> = [];
+    (ids as string[]).forEach((id, k) => {
+      const meta = (metadatas as Array<Record<string, unknown> | null>)[k];
+      // Client-side recheck: the where filter is the fast path, not the proof.
+      if (meta?.doc_type !== docType) return;
+      const sqliteId = meta.sqlite_id;
+      docs.push({ id, sqliteId: typeof sqliteId === 'number' && Number.isInteger(sqliteId) ? sqliteId : null });
+    });
+    return { rawCount: ids.length, docs };
+  }
+
+  /** Deletes the page's orphans; returns how many documents left the collection. */
+  private async deleteOrphansInPage(
+    docType: string,
+    page: Array<{ id: string; sqliteId: number | null }>,
+    rowExists: (sqliteIds: number[]) => Set<number>,
+    result: OrphanSweepResult,
+  ): Promise<number> {
+    const byRow = new Map<number, string[]>();
+    for (const doc of page) {
+      if (doc.sqliteId === null) continue;
+      byRow.set(doc.sqliteId, [...(byRow.get(doc.sqliteId) ?? []), doc.id]);
+    }
+    const alive = rowExists([...byRow.keys()]);
+    const manager = ChromaMcpManager.getInstance();
+    let deletedInPage = 0;
+    for (const [sqliteId, docIds] of byRow) {
+      if (alive.has(sqliteId)) continue;
+      result.orphaned += docIds.length;
+      const release = await this.acquireRowWriter(DOC_TYPE_ROW_KIND[docType] ?? docType, sqliteId);
+      try {
+        // A live insert may have re-created the row since the page was read.
+        if (rowExists([sqliteId]).has(sqliteId)) {
+          result.orphaned -= docIds.length;
+          continue;
+        }
+        for (let i = 0; i < docIds.length; i += this.BATCH_SIZE) {
+          const batch = docIds.slice(i, i + this.BATCH_SIZE);
+          try {
+            await manager.callTool('chroma_delete_documents', { collection_name: this.collectionName, ids: batch });
+          } catch (error: unknown) {
+            result.failed += docIds.length - i;
+            throw error;
+          }
+          result.deleted += batch.length;
+          deletedInPage += batch.length;
+        }
+      } finally {
+        release();
+      }
+    }
+    return deletedInPage;
   }
 
   /** Runs inside a SQL scope so many short statements in one sync job add up in the SLOW_REQUEST log. */

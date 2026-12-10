@@ -36,6 +36,14 @@ const CHROMA_DOC_TYPES: Record<IndexedRowKind, string> = {
   prompt: 'user_prompt',
 };
 
+// SQLite table behind each Chroma doc_type, for the orphan sweep's existence check.
+const CHROMA_DOC_TABLES: Record<string, string> = {
+  user_prompt: 'user_prompts',
+  observation: 'observations',
+  session_summary: 'session_summaries',
+};
+const SQLITE_IN_CHUNK = 500;
+
 const integerArrayLike = z.preprocess((value) => {
   if (Array.isArray(value)) return value;
   if (typeof value === 'string') {
@@ -197,6 +205,9 @@ function describeImportRowIssues(error: z.ZodError): string {
 }
 
 export class DataRoutes extends BaseRouteHandler {
+  private chromaCleanupQueue: Array<{ kind: IndexedRowKind; id: string }> = [];
+  private chromaCleanupDraining = false;
+
   constructor(
     private paginationHelper: PaginationHelper,
     private dbManager: DatabaseManager,
@@ -228,6 +239,7 @@ export class DataRoutes extends BaseRouteHandler {
     app.get('/api/stats', this.handleGetStats.bind(this));
     app.get('/api/projects', this.handleGetProjects.bind(this));
     app.post('/api/projects/merge', requireLocalhost, validateBody(projectMergeSchema), this.handleProjectMerge.bind(this));
+    app.post('/api/chroma/sweep-orphans', requireLocalhost, this.handleSweepChromaOrphans.bind(this));
     app.get('/api/sessions', this.handleGetSessions.bind(this));
     app.delete('/api/sessions/:platformSource/:contentSessionId', this.handleDeleteSession.bind(this));
 
@@ -488,17 +500,60 @@ export class DataRoutes extends BaseRouteHandler {
    * logged per row and never blocks or undoes the delete.
    */
   private scheduleChromaRowCleanup(rows: ReadonlyArray<{ kind: IndexedRowKind; id: string }>): void {
-    const chromaSync = this.dbManager.getChromaSync();
-    if (!chromaSync || rows.length === 0) return;
-    void (async () => {
-      for (const row of rows) {
+    if (rows.length === 0 || !this.dbManager.getChromaSync()) return;
+    this.chromaCleanupQueue.push(...rows);
+    if (!this.chromaCleanupDraining) void this.drainChromaCleanup();
+  }
+
+  /** Single FIFO drainer: at most one deleteRowDocuments in flight across all delete routes. */
+  private async drainChromaCleanup(): Promise<void> {
+    this.chromaCleanupDraining = true;
+    try {
+      for (let row = this.chromaCleanupQueue.shift(); row; row = this.chromaCleanupQueue.shift()) {
+        const chromaSync = this.dbManager.getChromaSync();
+        if (!chromaSync) continue;
         try {
           await chromaSync.deleteRowDocuments(CHROMA_DOC_TYPES[row.kind], Number(row.id));
         } catch (error: unknown) {
           logger.warn('CHROMA_SYNC', 'Post-delete Chroma cleanup failed', { kind: row.kind, sqlite_id: row.id, error });
         }
       }
-    })();
+    } finally {
+      this.chromaCleanupDraining = false;
+    }
+  }
+
+  /** Reclaim Chroma vectors whose SQLite row is gone (BRW-5OT5TG). One sweep at a time. */
+  private async handleSweepChromaOrphans(req: Request, res: Response): Promise<void> {
+    const docType = typeof req.query.docType === 'string' ? req.query.docType : 'user_prompt';
+    const table = CHROMA_DOC_TABLES[docType];
+    if (!table) {
+      res.status(400).json({ error: 'Invalid docType', allowed: Object.keys(CHROMA_DOC_TABLES) });
+      return;
+    }
+    const chromaSync = this.dbManager.getChromaSync();
+    if (!chromaSync) {
+      res.status(503).json({ error: 'Chroma is not enabled' });
+      return;
+    }
+    const db = this.dbManager.getSessionStore().db;
+    const rowExists = (ids: number[]): Set<number> => {
+      const found = new Set<number>();
+      for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK) {
+        const chunk = ids.slice(i, i + SQLITE_IN_CHUNK);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = db.prepare(`SELECT id FROM ${table} WHERE id IN (${placeholders})`).all(...chunk) as Array<{ id: number }>;
+        for (const row of rows) found.add(row.id);
+      }
+      return found;
+    };
+    try {
+      const result = await chromaSync.sweepOrphans(docType, rowExists);
+      res.status(result.error ? 500 : 200).json(result);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      res.status(message === 'Orphan sweep already running' ? 409 : 500).json({ error: message });
+    }
   }
 
   /** Production deletion surface: safety check and row delete for a single content row. */
