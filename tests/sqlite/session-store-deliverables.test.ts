@@ -20,7 +20,7 @@ describe('SessionStore deliverables', () => {
     const tables = store.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name = 'deliverables'").all();
     expect(tables).toHaveLength(1);
     const latest = store.db.query('SELECT MAX(version) AS version FROM schema_versions').get() as { version: number };
-    expect(latest.version).toBe(68);
+    expect(latest.version).toBe(69);
   });
 
   it('records one row per session and bucket copy, and finds the row a re-fired Stop already wrote', () => {

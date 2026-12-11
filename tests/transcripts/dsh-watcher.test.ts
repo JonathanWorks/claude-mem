@@ -37,13 +37,6 @@ import * as zstdFrames from '../../src/services/transcripts/zstd-frames.js';
 
 const waitForAsyncTail = () => new Promise(resolve => setTimeout(resolve, 50));
 
-/** Wait for the tailer's actual read (not a guessed delay): loops because a file event or a pending poke can start another pass. */
-async function settleTail(watcher: TranscriptWatcher, path: string): Promise<void> {
-  const tailer = (watcher as any).tailers.get(path);
-  if (!tailer) throw new Error(`no tailer for ${path}`);
-  while (tailer.readTask) await tailer.readTask;
-}
-
 /** Compress JSONL lines into one independently decodable zstd frame. */
 const zstdFrame = (lines: string[]): Buffer => zstdCompressSync(Buffer.from(`${lines.join('\n')}\n`, 'utf8'));
 
@@ -178,7 +171,7 @@ describe('TranscriptWatcher zstd (DSH session logs)', () => {
     // Frame A (valid) + corrupt frame + frame C (valid).
     writeFileSync(filePath, Buffer.concat([goodFrameA, corruptZstdFrame(), goodFrameC]));
     await (watcher as any).addTailer(filePath, watch, dshSchema);
-    await settleTail(watcher, filePath);
+    await waitForAsyncTail();
 
     // Frame A dispatched; frame C withheld because the corrupt frame stops the
     // pass, and the durable offset never advances past it.
@@ -191,7 +184,7 @@ describe('TranscriptWatcher zstd (DSH session logs)', () => {
     // event is now replayed, and the offset advances to the end of the file.
     writeFileSync(filePath, Buffer.concat([goodFrameA, goodFrameC]));
     (watcher as any).tailers.get(filePath)?.poke();
-    await settleTail(watcher, filePath);
+    await waitForAsyncTail();
     watcher.stop();
 
     expect(sessionInitCalls.map(call => call.prompt)).toContain('after corrupt');

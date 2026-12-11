@@ -24,6 +24,25 @@ import {
 } from './connection.js';
 import { projectScopeSql, scopedProjects } from './project-read-keys.js';
 import { pageMatchingRows } from './stream-rows.js';
+import { isPromptTrigramIndexComplete, PROMPT_TRIGRAM_TABLE } from '../infrastructure/PromptSearchIndex.js';
+
+/** The whole query as one FTS5 phrase: quotes doubled, every other character literal. */
+export function toFtsPhrase(query: string): string {
+  return `"${query.replace(/"/g, '""')}"`;
+}
+
+// A lone surrogate is encoded together with a neighbouring character, so it shortens the
+// UTF-8 text SQLite sees below the 3 characters a trigram lookup needs.
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/**
+ * True when MATCH can safely supply candidates for this query: at least three code points,
+ * no NUL (FTS5 rejects it as an unterminated string) and no lone surrogate. Otherwise LIKE
+ * alone answers, as it did before the index existed.
+ */
+export function canUseTrigramCandidates(query: string): boolean {
+  return !query.includes('\u0000') && !LONE_SURROGATE.test(query) && [...query].length >= 3;
+}
 
 /**
  * Code-point ranges of the scripts FTS5's unicode61 tokenizer cannot segment: Thai and Lao,
@@ -1190,6 +1209,13 @@ export class SessionSearch {
 
       params.push(limit, offset);
       return this.db.prepare(sql).all(...params) as UserPromptSearchResult[];
+    }
+
+    // Candidates come from the trigram index when it covers every row and the query has a
+    // trigram to look up; LIKE below stays the exact filter, so results are unchanged.
+    if (canUseTrigramCandidates(query) && isPromptTrigramIndexComplete(this.db)) {
+      baseConditions.push(`up.id IN (SELECT rowid FROM ${PROMPT_TRIGRAM_TABLE} WHERE ${PROMPT_TRIGRAM_TABLE} MATCH ?)`);
+      params.push(toFtsPhrase(query));
     }
 
     const escapedQuery = query.replace(/[\\%_]/g, '\\$&');

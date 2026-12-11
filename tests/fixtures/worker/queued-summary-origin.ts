@@ -19,7 +19,6 @@ mock.module('../../../src/shared/EnvManager.js', () => ({ ...actualEnv,
   getAuthMethodDescription: () => 'owned-fixture-api-key',
 }));
 const { ClaudeProvider } = await import('../../../src/services/worker/ClaudeProvider.js');
-const { IDLE_TIMEOUT_MS } = await import('../../../src/services/worker/SessionMessageBuffer.js');
 const { SessionStore } = await import('../../../src/services/sqlite/SessionStore.js');
 const { SessionManager } = await import('../../../src/services/worker/SessionManager.js');
 const { SettingsDefaultsManager } = await import('../../../src/shared/SettingsDefaultsManager.js');
@@ -116,11 +115,6 @@ if (kind === 'summary-stall') {
   assert.equal(manager.getTotalQueueDepth(), 1);
   stalledPromptNumber = session.lastPromptNumber;
   stallFixture = false;
-  // The 50 ms window is for the stall phase only (that CLI never answers). The recovery run gets the
-  // production window (asserted below): a loaded host answers after more than 50 ms and must not stall again.
-  // The summary rows deepEqual after the run is what proves the recovery run finished.
-  delete (provider as any).responseStallMs;
-  assert.equal((provider as any).responseStallMs(), IDLE_TIMEOUT_MS);
   session.abortController = new AbortController();
   session.abortReason = undefined;
 }

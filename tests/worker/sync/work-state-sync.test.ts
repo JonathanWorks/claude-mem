@@ -507,7 +507,10 @@ function rollBackWorkStateSyncSteps(db: Database): void {
   // observation_files row would otherwise remain the newest applied version
   // and the fixture would no longer be a database main left at v65.
   db.run('DROP TABLE IF EXISTS observation_files');
-  db.run('DELETE FROM schema_versions WHERE version IN (66, 67, 68)');
+  for (const suffix of ['ai', 'ad', 'au']) db.run(`DROP TRIGGER IF EXISTS user_prompts_trigram_${suffix}`);
+  db.run('DROP TABLE IF EXISTS user_prompts_trigram');
+  db.run('DROP TABLE IF EXISTS user_prompts_trigram_state');
+  db.run('DELETE FROM schema_versions WHERE version IN (66, 67, 68, 69)');
 }
 
 /** Counts every attempt to write the v65 row, kept or ignored: a BEFORE trigger fires either way. */
