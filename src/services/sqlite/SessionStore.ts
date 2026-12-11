@@ -63,8 +63,17 @@ import { isSubagentEvent } from '../../shared/subagent-predicate.js';
 import { findRecentDuplicateUserPrompt as findRecentDuplicateUserPromptRecord } from './prompts/get.js';
 import { normalizeStoredPromptText, MEDIA_PROMPT_PLACEHOLDER } from './prompt-storage.js';
 import { stripMemoryTags } from '../../utils/tag-stripping.js';
-import { applySqliteConnectionPragmas, assertSchemaWriterCompatible, claimSchemaWriter, LATEST_SCHEMA_VERSION } from './connection.js';
+import { applySqliteConnectionPragmas, assertSchemaWriterCompatible, claimSchemaWriter, LATEST_SCHEMA_VERSION, SchemaNewerThanBinaryError } from './connection.js';
 import { streamRows } from './stream-rows.js';
+import {
+  PROMPT_TRIGRAM_STATE_TABLE,
+  PROMPT_TRIGRAM_STATE_TABLE_SQL,
+  PROMPT_TRIGRAM_TABLE,
+  PROMPT_TRIGRAM_TABLE_SQL,
+  PROMPT_TRIGRAM_TRIGGERS_SQL,
+  PROMPT_TRIGRAM_TRIGGER_NAMES,
+  PROMPT_TRIGRAM_COMPLETE,
+} from '../infrastructure/PromptSearchIndex.js';
 import { OBSERVATIONS_FTS_TRIGGERS_SQL, SESSION_SUMMARIES_FTS_TRIGGERS_SQL } from './SessionSearch.js';
 import {
   assertCanonicalDecimal,
@@ -323,6 +332,58 @@ export class SessionStore {
     this.ensureMergedIntoProjectCoveringIndexes();
     this.ensureNativePromptIdentity();
     this.ensureObservationFileIndex();
+    this.ensurePromptTrigramIndex();
+  }
+
+  /**
+   * v69: trigram index over user_prompts.prompt_text for substring search (see
+   * PromptSearchIndex.ts). The migration only creates the empty index, its state row and its
+   * triggers; the worker fills it in bounded steps. A database that already has v69 but lost a
+   * trigger or the state row (user_prompts rebuilt, objects dropped by hand) is reset to an
+   * empty index, since an index that missed writes must never read as complete. If this SQLite
+   * has no FTS5 trigram tokenizer the version is still recorded and search stays on LIKE.
+   */
+  private ensurePromptTrigramIndex(): void {
+    try {
+      this.db.transaction(() => {
+        const tableExists = this.db.query(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        ).get(PROMPT_TRIGRAM_TABLE) != null;
+        const recorded = this.db.query('SELECT 1 FROM schema_versions WHERE version = 69').get() != null;
+        if (recorded && !tableExists) return;
+
+        const placeholders = PROMPT_TRIGRAM_TRIGGER_NAMES.map(() => '?').join(',');
+        const triggerCount = (this.db.query(
+          `SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name IN (${placeholders})`,
+        ).get(...PROMPT_TRIGRAM_TRIGGER_NAMES) as { n: number }).n;
+        const hasState = this.db.query('SELECT name FROM sqlite_master WHERE type = ? AND name = ?')
+          .get('table', PROMPT_TRIGRAM_STATE_TABLE) != null
+          && this.db.query(`SELECT 1 FROM ${PROMPT_TRIGRAM_STATE_TABLE} WHERE id = 1`).get() != null;
+        const intact = tableExists && hasState && triggerCount === PROMPT_TRIGRAM_TRIGGER_NAMES.length;
+
+        if (!intact) {
+          this.db.run(PROMPT_TRIGRAM_STATE_TABLE_SQL);
+          this.db.run(`INSERT OR REPLACE INTO ${PROMPT_TRIGRAM_STATE_TABLE} (id, indexed_through, merged) VALUES (1, 0, 0)`);
+          if (!tableExists) this.db.run(PROMPT_TRIGRAM_TABLE_SQL);
+          else this.db.run(`INSERT INTO ${PROMPT_TRIGRAM_TABLE}(${PROMPT_TRIGRAM_TABLE}) VALUES('delete-all')`);
+          for (const name of PROMPT_TRIGRAM_TRIGGER_NAMES) {
+            this.db.run(`DROP TRIGGER IF EXISTS ${name}`);
+            this.db.run(PROMPT_TRIGRAM_TRIGGERS_SQL[name]);
+          }
+          // Nothing to index: cover future rows through the triggers at once.
+          if (this.db.query('SELECT 1 FROM user_prompts LIMIT 1').get() == null) {
+            this.db.run(`UPDATE ${PROMPT_TRIGRAM_STATE_TABLE} SET indexed_through = ${PROMPT_TRIGRAM_COMPLETE}, merged = 1 WHERE id = 1`);
+          }
+        }
+        this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)')
+          .run(69, new Date().toISOString());
+      }).immediate();
+    } catch (error: unknown) {
+      if (error instanceof SchemaNewerThanBinaryError) throw error;
+      logger.warn('DB', 'Prompt trigram index unavailable; prompt search stays on LIKE', {}, error instanceof Error ? error : new Error(String(error)));
+      this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)')
+        .run(69, new Date().toISOString());
+    }
   }
 
   /**

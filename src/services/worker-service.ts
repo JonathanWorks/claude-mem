@@ -78,6 +78,7 @@ import {
 } from './infrastructure/ProcessManager.js';
 import { runOneTimeV12_4_3Cleanup } from './infrastructure/CleanupV12_4_3.js';
 import { scheduleOneTimeFtsBloatReclaim } from './infrastructure/FtsMaintenance.js';
+import { schedulePromptTrigramIndexBuild } from './infrastructure/PromptSearchIndex.js';
 import { reclaimGhostListeningPort, startWorkerHeartbeat } from '../shared/port-reclaim.js';
 import {
   isPortInUse,
@@ -293,6 +294,7 @@ export class WorkerService implements WorkerRef {
   private readonly hookSpoolDrainer = new HookSpoolDrainer(this.hookSpool);
 
   private dbManager: DatabaseManager;
+  private promptTrigramBuild: { cancel(): void } | null = null;
   private sessionManager: SessionManager;
   public sseBroadcaster: SSEBroadcaster;
   private sdkAgent: ClaudeProvider;
@@ -854,6 +856,10 @@ export class WorkerService implements WorkerRef {
       // on an unref'd timer so startup and health checks never wait for it.
       scheduleOneTimeFtsBloatReclaim(this.dbManager.getConnection());
 
+      // Fill the prompt trigram index (schema v69) in bounded background steps; prompt search
+      // uses it once it covers every row and stays on LIKE until then.
+      this.promptTrigramBuild = schedulePromptTrigramIndexBuild(this.dbManager.getConnection());
+
       // Worktree adoption stays fire-and-forget (#2122) — init never awaits
       // it — but it is kicked only after dbManager.initialize() and the
       // one-time cleanup above have finished: adoption writes through its own
@@ -1243,6 +1249,8 @@ export class WorkerService implements WorkerRef {
       isShuttingDown: () => this.isShuttingDown,
       markShuttingDown: () => { this.isShuttingDown = true; },
       beforeGracefulShutdown: async () => {
+        this.promptTrigramBuild?.cancel();
+        this.promptTrigramBuild = null;
         this.workViewRoutes?.close();
         this.workViewRoutes = null;
         this.chromaGrowthAlarm?.stop();

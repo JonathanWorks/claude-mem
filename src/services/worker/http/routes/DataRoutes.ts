@@ -5,7 +5,7 @@ import path from 'path';
 import { readFileSync, statSync, existsSync } from 'fs';
 import { logger } from '../../../../utils/logger.js';
 import { logChromaWriteFailure } from '../../search/errors.js';
-import { getPackageRoot, paths } from '../../../../shared/paths.js';
+import { DB_PATH, getPackageRoot, paths } from '../../../../shared/paths.js';
 import { getWorkerPort } from '../../../../shared/worker-utils.js';
 import { PaginationHelper } from '../../PaginationHelper.js';
 import { DatabaseManager } from '../../DatabaseManager.js';
@@ -25,6 +25,15 @@ import { getUptimeSeconds } from '../../../../shared/uptime.js';
 import { assertCanonicalDecimal, type ContentKind } from '../../../sync/CanonicalContent.js';
 import type { CloudSync } from '../../../sync/CloudSync.js';
 import { emitContextInvalidation } from '../../../../shared/context-invalidation.js';
+import { findRepeatCandidates, recheckRepeat } from '../../../sqlite/prompts/repeat-cleanup.js';
+import {
+  CleanupSnapshotError,
+  defaultCleanupSnapshotRunner,
+  defaultFreeBytes,
+  takeCleanupSnapshot,
+  type CleanupSnapshot,
+  type CleanupSnapshotDeps,
+} from '../../../sqlite/prompts/cleanup-snapshot.js';
 import { projectReadKeysFor } from '../../search/project-where-filter.js';
 
 // Chroma doc_type per content kind. Observation and summary id spaces overlap,
@@ -204,7 +213,52 @@ function describeImportRowIssues(error: z.ZodError): string {
     .join('; ');
 }
 
+const REPEAT_CLEANUP_BATCH_SIZE = 50;
+const REPEAT_CLEANUP_SAMPLE_IDS = 20;
+
+const REPEAT_CLEANUP_CONFIRM_VALUE = 'delete-repeats';
+const REPEAT_CLEANUP_QUERY_KEYS = ['confirm', 'dryRun'];
+
+type RepeatCleanupMode = { ok: true; dryRun: boolean } | { ok: false; error: string };
+
+/**
+ * Query of the destructive cleanup route. With no parameters the run is a DRY RUN; only
+ * confirm=delete-repeats (one value, exact) makes it real, so a misspelled key can never
+ * turn into a delete. dryRun=1 or true is accepted as an explicit dry run and wins over a
+ * confirm beside it. Any other key, a repeated or bracketed value, or any other value is an
+ * error naming it.
+ */
+function parseRepeatCleanupQuery(query: Record<string, unknown>): RepeatCleanupMode {
+  for (const key of Object.keys(query)) {
+    if (!REPEAT_CLEANUP_QUERY_KEYS.includes(key)) {
+      return { ok: false, error: `Unknown query parameter ${JSON.stringify(key)}; only confirm=${REPEAT_CLEANUP_CONFIRM_VALUE} (real run) and dryRun=1 are accepted` };
+    }
+  }
+  const { confirm, dryRun } = query;
+  if (dryRun !== undefined && !(typeof dryRun === 'string' && ['1', 'true'].includes(dryRun.toLowerCase()))) {
+    return { ok: false, error: `dryRun must be 1 or true when present; got ${JSON.stringify(dryRun)}` };
+  }
+  if (confirm !== undefined && confirm !== REPEAT_CLEANUP_CONFIRM_VALUE) {
+    return { ok: false, error: `confirm must be exactly ${REPEAT_CLEANUP_CONFIRM_VALUE}; got ${JSON.stringify(confirm)}` };
+  }
+  return { ok: true, dryRun: dryRun !== undefined || confirm === undefined };
+}
+
+export interface DataRoutesOptions {
+  /** Live database the cleanup snapshots; default: the shared claude-mem.db. */
+  liveDbPath?: string;
+  /** Directory of the cleanup's own snapshots; default: <backups>/cleanup-repeats. */
+  cleanupSnapshotDir?: string;
+  /** Snapshot job (test seam); default: the child-process job BackupManager uses. */
+  cleanupSnapshotJob?: CleanupSnapshotDeps['runJob'];
+  /** Free bytes on the snapshot volume (test seam); default: statfs. */
+  cleanupFreeBytes?: CleanupSnapshotDeps['freeBytes'];
+  now?: () => number;
+  repeatCleanupBatchSize?: number;
+}
+
 export class DataRoutes extends BaseRouteHandler {
+  private repeatCleanupRunning = false;
   private chromaCleanupQueue: Array<{ kind: IndexedRowKind; id: string }> = [];
   private chromaCleanupDraining = false;
 
@@ -214,7 +268,8 @@ export class DataRoutes extends BaseRouteHandler {
     private sessionManager: SessionManager,
     private sseBroadcaster: SSEBroadcaster,
     private workerService: WorkerService,
-    private startTime: number
+    private startTime: number,
+    private options: DataRoutesOptions = {}
   ) {
     super();
   }
@@ -240,6 +295,7 @@ export class DataRoutes extends BaseRouteHandler {
     app.get('/api/projects', this.handleGetProjects.bind(this));
     app.post('/api/projects/merge', requireLocalhost, validateBody(projectMergeSchema), this.handleProjectMerge.bind(this));
     app.post('/api/chroma/sweep-orphans', requireLocalhost, this.handleSweepChromaOrphans.bind(this));
+    app.post('/api/prompts/cleanup-repeats', requireLocalhost, this.handleCleanupRepeats.bind(this));
     app.get('/api/sessions', this.handleGetSessions.bind(this));
     app.delete('/api/sessions/:platformSource/:contentSessionId', this.handleDeleteSession.bind(this));
 
@@ -554,6 +610,127 @@ export class DataRoutes extends BaseRouteHandler {
       const message = error instanceof Error ? error.message : String(error);
       res.status(message === 'Orphan sweep already running' ? 409 : 500).json({ error: message });
     }
+  }
+
+  /**
+   * On-demand cleanup of repeated prompts (rule: sqlite/prompts/repeat-cleanup.ts). Deletes only
+   * with ?confirm=delete-repeats; without it the run is a dry run that only counts and takes no
+   * snapshot. A real run with candidates first takes its own snapshot of the live database
+   * (cleanup-snapshot.ts: VACUUM INTO in a child process, so the request thread only awaits),
+   * and deletes nothing if that fails (500) or the disk is short (507). Deletes go through
+   * the same assertRowDeletable / commitRowDelete path as DELETE /api/prompt/:id, a batch per
+   * transaction, with a recheck of each row inside it. Long on a large database: call it
+   * without a client timeout; a second call during a run gets 409.
+   */
+  private handleCleanupRepeats = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
+    if (isForeignLoopbackBrowserWrite(req)) {
+      res.status(403).json({ error: 'Prompt cleanup from a different localhost origin is not allowed' });
+      return;
+    }
+    const mode = parseRepeatCleanupQuery(req.query as Record<string, unknown>);
+    if (!mode.ok) {
+      this.badRequest(res, mode.error);
+      return;
+    }
+    const { dryRun } = mode;
+    if (this.repeatCleanupRunning) {
+      res.status(409).json({ error: 'Repeat cleanup already running' });
+      return;
+    }
+    this.repeatCleanupRunning = true;
+    try {
+      await this.runRepeatCleanup(res, dryRun);
+    } finally {
+      this.repeatCleanupRunning = false;
+    }
+  });
+
+  private async runRepeatCleanup(res: Response, dryRun: boolean): Promise<void> {
+    const store = this.dbManager.getSessionStore();
+    const cloudSync = this.dbManager.getCloudSync();
+    if (!dryRun && cloudSync?.isConfigured() && !cloudSync.status().deviceId) {
+      res.status(503).json({ error: 'cloud sync identity unavailable; refusing an unreplicated delete' });
+      return;
+    }
+
+    const { groups, candidates } = await findRepeatCandidates(store.db);
+    const summary = {
+      dryRun, groups, candidates: candidates.length, deleted: 0, skippedRecheck: 0, failed: 0, snapshot: null as CleanupSnapshot | null,
+      sampleIds: candidates.slice(0, REPEAT_CLEANUP_SAMPLE_IDS).map(candidate => candidate.id),
+    };
+    if (dryRun) {
+      res.json(summary);
+      return;
+    }
+
+    if (candidates.length === 0) {
+      res.json(summary);
+      return;
+    }
+    try {
+      summary.snapshot = await this.takeSnapshot();
+    } catch (error: unknown) {
+      if (error instanceof CleanupSnapshotError) {
+        logger.error('DB', 'Repeat cleanup refused: no verified snapshot', {}, error);
+        res.status(error.status).json({ error: error.message, ...error.detail });
+        return;
+      }
+      throw error;
+    }
+
+    const batchSize = this.options.repeatCleanupBatchSize ?? REPEAT_CLEANUP_BATCH_SIZE;
+    for (let start = 0; start < candidates.length; start += batchSize) {
+      const batch = candidates.slice(start, start + batchSize);
+      const skippedBeforeBatch = summary.skippedRecheck;
+      const deletable = batch.filter(candidate => {
+        const check = this.assertRowDeletable(cloudSync, store, 'prompt', String(candidate.id));
+        if (!check.ok) summary.failed++;
+        return check.ok;
+      });
+      const deletedIds: string[] = [];
+      try {
+        store.db.transaction(() => {
+          for (const candidate of deletable) {
+            if (!recheckRepeat(store.db, candidate)) {
+              summary.skippedRecheck++;
+              continue;
+            }
+            this.commitRowDelete(cloudSync, store, 'prompt', 'user_prompts', String(candidate.id));
+            deletedIds.push(String(candidate.id));
+          }
+        }).immediate();
+      } catch (error: unknown) {
+        // The transaction rolled back, so its rechecks and deletes did not happen: the whole
+        // batch counts once, as failed, never as skipped as well.
+        const discardedSkips = summary.skippedRecheck - skippedBeforeBatch;
+        summary.skippedRecheck = skippedBeforeBatch;
+        summary.failed += deletable.length;
+        logger.warn('DB', 'Repeat cleanup batch failed and was rolled back', { batchStart: start, discardedSkips }, error instanceof Error ? error : new Error(String(error)));
+        continue;
+      }
+      summary.deleted += deletedIds.length;
+      this.scheduleChromaRowCleanup(deletedIds.map(id => ({ kind: 'prompt' as const, id })));
+      for (const id of deletedIds) {
+        this.sseBroadcaster.broadcast({ type: 'item_deleted', itemType: 'prompt', id: Number(id) });
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    if (summary.deleted > 0) emitContextInvalidation('all', 'cleanup-repeats', 'removal');
+    logger.info('DB', 'Repeat cleanup finished', {
+      groups: summary.groups, candidates: summary.candidates, deleted: summary.deleted,
+      skippedRecheck: summary.skippedRecheck, failed: summary.failed,
+    });
+    res.json(summary);
+  }
+
+  private takeSnapshot(): Promise<CleanupSnapshot> {
+    return takeCleanupSnapshot({
+      liveDbPath: this.options.liveDbPath ?? DB_PATH,
+      snapshotDir: this.options.cleanupSnapshotDir ?? path.join(paths.backups(), 'cleanup-repeats'),
+      now: this.options.now ?? Date.now,
+      runJob: this.options.cleanupSnapshotJob ?? defaultCleanupSnapshotRunner,
+      freeBytes: this.options.cleanupFreeBytes ?? defaultFreeBytes,
+    });
   }
 
   /** Production deletion surface: safety check and row delete for a single content row. */
