@@ -1,0 +1,37 @@
+# Swarm lead — ADR-002a.
+#
+# Selected by the [swarm] lead marker rather than by [dispatch] statuses: a lead
+# is launched for a specific card and may spawn its own teammates.
+#
+# Model names and flags are CONFIGURATION, not code. Adding another agent CLI
+# means adding a [runtime.<name>] block here.
+
+[agent]
+name = "Swarm Lead"
+description = "Leads a card's swarm in its own worktree; may spawn teammates."
+tier = "capable"
+
+[swarm]
+lead = true
+
+[runtime]
+preferred = "claude-code"
+
+[runtime.claude-code]
+# Fallback when the card's sovereignty tier has no entry in by_tier below.
+model = "sonnet"
+flags = ""
+prompt_file = ".brw/prompts/build.md"
+
+# Matches what `brw create --help` documents: T1=opus..T5=haiku.
+[runtime.claude-code.by_tier]
+T1 = "opus"
+T2 = "opus"
+T3 = "sonnet"
+T4 = "haiku"
+T5 = "haiku"
+
+# Agent Teams lets the lead spawn teammates in tmux splits. Claude-Code-specific,
+# which is why it is config here rather than a literal in the dispatcher.
+[runtime.claude-code.env]
+CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "1"

@@ -1,0 +1,10 @@
+# Worktrunk project config for claude-mem (the JonathanWorks fork). brw-zubjrr.
+# The integration branch is `pwm`: merge with `wt merge pwm`.
+# Each gate is a single-token script that fails closed (`set -euo pipefail`);
+# wt's runner mis-evaluates gate commands that carry arguments.
+
+[[pre-merge]]
+typecheck = "scripts/wt-gate-typecheck.sh"
+
+[[pre-merge]]
+fast-tests = "scripts/wt-gate-fast-tests.sh"
