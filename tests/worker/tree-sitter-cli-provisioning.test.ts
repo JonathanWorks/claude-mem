@@ -16,6 +16,10 @@ describe('worker tree-sitter CLI provisioning', () => {
   const REPO_TREE_SITTER_BINARY = join(import.meta.dir, '..', '..', 'node_modules', 'tree-sitter-cli', TREE_SITTER_BINARY_NAME);
   // The fake download is the repo's own tree-sitter build, so pin its digest.
   const pinRepoBinary = () => createHash('sha256').update(readFileSync(REPO_TREE_SITTER_BINARY)).digest('hex');
+  // No network: install.js is a local copy. A test that runs it or execs the real binary still spawns
+  // a process and moves 20 MB (copy, three sha256 passes), about 1 s alone and past the 5 s default
+  // when the lane is loaded. The bound only guards a hang; it asserts no speed.
+  const PROVISION_TIMEOUT_MS = 30_000;
   let pluginRoot: string;
 
   beforeEach(() => {
@@ -48,7 +52,7 @@ describe('worker tree-sitter CLI provisioning', () => {
 
     expect(await provisionTreeSitterCliForPluginRoot(pluginRoot, pinRepoBinary)).toBe('provisioned');
     expect(existsSync(treeSitterCliBinaryPath(pluginRoot))).toBe(true);
-  });
+  }, PROVISION_TIMEOUT_MS);
 
   it('leaves a working executable alone', async () => {
     const cliDir = writeMarketplaceCliPackage("throw new Error('install.js must not run');");
@@ -56,7 +60,7 @@ describe('worker tree-sitter CLI provisioning', () => {
     if (process.platform !== 'win32') chmodSync(join(cliDir, TREE_SITTER_BINARY_NAME), 0o755);
 
     expect(await provisionTreeSitterCliForPluginRoot(pluginRoot)).toBe('already-usable');
-  });
+  }, PROVISION_TIMEOUT_MS);
 
   it('has nothing to provision without the tree-sitter-cli package', async () => {
     expect(await provisionTreeSitterCliForPluginRoot(pluginRoot)).toBe('no-package');
@@ -67,7 +71,7 @@ describe('worker tree-sitter CLI provisioning', () => {
 
     await expect(provisionTreeSitterCliForPluginRoot(pluginRoot, pinRepoBinary)).rejects.toMatchObject({ code: 1 });
     expect(existsSync(treeSitterCliBinaryPath(pluginRoot))).toBe(false);
-  });
+  }, PROVISION_TIMEOUT_MS);
 
   it('re-downloads when the existing executable is corrupt (SHA mismatch)', async () => {
     const cliDir = writeMarketplaceCliPackage(downloadingInstallScript);
@@ -76,7 +80,7 @@ describe('worker tree-sitter CLI provisioning', () => {
 
     expect(await provisionTreeSitterCliForPluginRoot(pluginRoot, pinRepoBinary)).toBe('provisioned');
     expect(await isTreeSitterCliBinaryUsable(pluginRoot)).toBe(true);
-  });
+  }, PROVISION_TIMEOUT_MS);
 
   // #4758: the executable is intact (matches the pinned SHA-256) but the OS
   // cannot run it (e.g. linked against a newer glibc). Downloading the same
@@ -94,7 +98,7 @@ describe('worker tree-sitter CLI provisioning', () => {
       .rejects.toThrow(/is intact \(SHA-256 matches the pinned value\) but cannot run on this system/);
     // The binary is untouched: no download was attempted.
     expect(readFileSync(binaryPath).equals(intactButBroken)).toBe(true);
-  });
+  }, PROVISION_TIMEOUT_MS);
 
   it('fails fast when the binary is absent but the package version has no pinned SHA', async () => {
     writeMarketplaceCliPackage("throw new Error('install.js must not run');");
@@ -116,7 +120,7 @@ describe('worker tree-sitter CLI provisioning', () => {
 
     expect(await provisionTreeSitterCliForPluginRoot(pluginRoot, pinIntact)).toBe('provisioned');
     expect(await isTreeSitterCliBinaryUsable(pluginRoot)).toBe(true);
-  });
+  }, PROVISION_TIMEOUT_MS);
 
   // #4758: the release asset links against GLIBC_2.39, so Ubuntu 22.04,
   // Debian 12 and RHEL 9 refuse it. Provisioning then installs the conda-forge

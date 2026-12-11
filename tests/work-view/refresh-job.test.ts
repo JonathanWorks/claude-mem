@@ -125,9 +125,9 @@ const REVIEW_READS = PUBLISHES * (LEDGER_REQUESTS + NEW_REQUESTS) * COUNTS_PER_S
  * texts, the exact count of each, and the plan of the review read. The witness still needs a finite budget, so the run passes this one.
  */
 const NO_TIME_BUDGET_MS = Number.MAX_SAFE_INTEGER;
-/** A budget the over-budget probe exceeds with a statement that really costs time: the 3M-row recursion below takes far longer than 1 ms, load only lengthens it. */
+/** A budget the over-budget probe exceeds with a statement that really costs time: the 300k-row recursion below takes tens of ms against a 1 ms budget, load only lengthens it. */
 const PROBE_BUDGET_MS = 1;
-const COSTLY_STATEMENT = 'WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counter WHERE n < 3000000) SELECT count(*) AS n FROM counter';
+const COSTLY_STATEMENT = 'WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counter WHERE n < 300000) SELECT count(*) AS n FROM counter';
 
 /** The one statement text of a production my-focus write, as recorded from SessionStore.appendWorkStateEntry (set in beforeEach). */
 let focusWriteSql = '';
@@ -476,7 +476,7 @@ describe('a refresh run through WorkViewRoutes', () => {
       const answered = database.prepare(COSTLY_STATEMENT).get();
       const main = witness.finish();
       // EXECUTION: the recursion ran to its end, the statement was recorded, and its time was added up: a dead accumulator reads 0 and passes the budget.
-      expect(answered).toEqual({ n: 3_000_000 });
+      expect(answered).toEqual({ n: 300_000 });
       expect(main.total).toBe(2);
       expect(main.sqlMs).toBeGreaterThan(PROBE_BUDGET_MS);
       // The costliest-statement measurement reads it too.
@@ -487,7 +487,7 @@ describe('a refresh run through WorkViewRoutes', () => {
       database.prepare(COSTLY_STATEMENT).get();
       expect(roomy.finish().problem).toBeNull();
       database.close();
-    });
+    }, 30_000);
 
     it('fails when the report cannot name every statement (a fourth distinct text)', () => {
       const database = connection();
