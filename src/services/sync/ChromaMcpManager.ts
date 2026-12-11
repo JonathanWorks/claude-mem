@@ -21,6 +21,13 @@ import { captureProcessName, captureProcessStartToken, isSameProcess, isSameProc
 import { clearDependencyStatus, recordChromaVectorSearchUnavailable, recordUvxVectorSearchUnavailable } from '../../shared/dependency-health.js';
 import { ChromaUnavailableError } from '../worker/search/errors.js';
 import type { ChromaCollectionDrop } from './ChromaSync.js';
+import {
+  checkChromaStoreIntegrity,
+  getChromaIntegrityStatus,
+  getChromaRunDisable,
+  type ChromaIntegrityStatus,
+} from './chroma-run-gate.js';
+import type { ChromaGrowthAlarm, GrowthAlarmStatus } from './chroma-growth-alarm.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -248,6 +255,12 @@ const claudeMemVersion = typeof __DEFAULT_PACKAGE_VERSION__ !== 'undefined' ? __
 // re-acquire a lock that this process already owns.
 const CHROMA_WRITER_OWNER_ID = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
 
+export interface ChromaStorageStatus {
+  integrity: ChromaIntegrityStatus;
+  growthAlarm: GrowthAlarmStatus;
+  mutationsHalted: string | null;
+}
+
 export class ChromaMcpManager {
   private static instance: ChromaMcpManager | null = null;
   private client: Client | null = null;
@@ -293,6 +306,9 @@ export class ChromaMcpManager {
   private readonly mutationTimeoutMs: number;
   private readonly serializeMutations: boolean;
   private acceptingLocalMutations = true;
+  /** Latched reason Chroma mutations stopped for this run (growth alarm); null while writes flow. */
+  private mutationsHaltedReason: string | null = null;
+  private growthAlarm: ChromaGrowthAlarm | null = null;
   private chromaCrashCount = 0;
   private chromaLastExit: ChromaCrashState['lastExit'] = null;
   private static uvxAvailabilityProbe: ((command: string, env: Record<string, string>, platform: NodeJS.Platform) => boolean) | null = null;
@@ -323,6 +339,10 @@ export class ChromaMcpManager {
   }
 
   private async ensureConnected(): Promise<void> {
+    const runDisable = getChromaRunDisable();
+    if (runDisable) {
+      throw new ChromaUnavailableError(runDisable.message);
+    }
     await this.waitForUnexpectedCloseCleanup();
 
     if (this.connected && this.client) {
@@ -444,6 +464,18 @@ export class ChromaMcpManager {
         });
         this.assertConnectionNotCancelled(connectionGeneration);
         ChromaMcpManager.assertChromaStoreCompatible(localChromaDataDir);
+        // BRW-Y7MZXM: corruption of an HNSW segment by an interrupted write
+        // (a crash, an OOM kill, a power cut, a killed orphan) cannot be ruled
+        // out by never signalling chroma-mcp, so it is DETECTED instead. This
+        // runs AFTER the orphan reclaim above, so any killed writer is gone and
+        // the files are quiescent, and BEFORE the spawn below: opening a bad
+        // link_lists.bin lets chroma's loadLinkLists trust garbage size
+        // prefixes. A failure latches Chroma off for this run; nothing is
+        // deleted or rewritten.
+        if (!(await checkChromaStoreIntegrity(localChromaDataDir))) {
+          throw new ChromaUnavailableError(getChromaRunDisable()!.message);
+        }
+        this.assertConnectionNotCancelled(connectionGeneration);
       }
 
       this.transport = new StdioClientTransport({
@@ -1405,7 +1437,37 @@ export class ChromaMcpManager {
     return !this.serializeMutations || this.acceptingLocalMutations;
   }
 
+  /**
+   * Stop sending Chroma mutations for the rest of this run; queries still work.
+   * Mutations already queued are rejected too: run() re-checks the halt before
+   * each one reaches chroma-mcp.
+   */
+  haltMutations(reason: string): void {
+    this.mutationsHaltedReason ??= reason;
+  }
+
+  private assertMutationsNotHalted(): void {
+    if (this.mutationsHaltedReason) {
+      throw new ChromaUnavailableError(`Chroma mutations are halted for this run: ${this.mutationsHaltedReason}`);
+    }
+  }
+
+  setGrowthAlarm(alarm: ChromaGrowthAlarm | null): void {
+    this.growthAlarm = alarm;
+  }
+
+  getStorageStatus(): ChromaStorageStatus {
+    return {
+      integrity: getChromaIntegrityStatus(),
+      growthAlarm: this.growthAlarm?.getStatus() ?? { state: 'idle' },
+      mutationsHalted: this.mutationsHaltedReason,
+    };
+  }
+
   async callTool(toolName: string, toolArguments: Record<string, unknown>): Promise<unknown> {
+    if (ChromaMcpManager.isMutationTool(toolName)) {
+      this.assertMutationsNotHalted();
+    }
     if (!this.serializeMutations || !ChromaMcpManager.isMutationTool(toolName)) {
       return this.callToolUnqueued(toolName, toolArguments);
     }
@@ -1561,6 +1623,8 @@ export class ChromaMcpManager {
         if (enqueuedGeneration !== this.connectionGeneration) {
           throw new ChromaMcpConnectionCancelledError('queued chroma-mcp mutation cancelled during shutdown');
         }
+        // The growth alarm may have halted mutations while this one waited.
+        this.assertMutationsNotHalted();
         return operation();
       });
 

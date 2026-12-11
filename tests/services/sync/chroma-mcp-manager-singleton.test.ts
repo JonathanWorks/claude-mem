@@ -452,11 +452,13 @@ function resetState(): void {
 }
 
 async function waitForCondition(predicate: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  // Connecting awaits the segment integrity check (real async fs), which takes
+  // macrotask turns, so yield to the event loop rather than microtasks.
+  for (let attempt = 0; attempt < 200; attempt += 1) {
     if (predicate()) {
       return;
     }
-    await Promise.resolve();
+    await new Promise<void>(resolve => setTimeout(resolve, 1));
   }
   throw new Error('Timed out waiting for test condition');
 }
