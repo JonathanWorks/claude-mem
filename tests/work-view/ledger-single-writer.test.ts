@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import * as fs from 'node:fs';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -361,10 +362,26 @@ describe('what the main thread pays for a ledger change', () => {
     }
     writeFileSync(join(ledgerDir, 'request-groups.json'), JSON.stringify({ version: 1, updatedAt: null, conversations, groups, ignored: {} }));
   }
-  /** Most milliseconds one change may take on the main thread (measured on this ledger, 3 runs: place 9-11 ms, apply 7-9 ms, progress 2.5 ms, story 0.2 ms; the bar is far under a 2 s health probe). */
-  const BUDGET_MS = 50;
+  /**
+   * The file-system work `run` does inside the ledger folder, counted at the node:fs functions the ledger code imports (the spies call
+   * through). Counting what a change touches does not move with the host's load, as a millisecond budget does.
+   */
+  function ledgerIo<T>(run: () => T) {
+    const inLedger = (call: unknown[]) => typeof call[0] === 'string' && call[0].startsWith(ledgerDir);
+    const spies = { read: spyOn(fs, 'readFileSync'), readdir: spyOn(fs, 'readdirSync'), write: spyOn(fs, 'writeFileSync'), rename: spyOn(fs, 'renameSync') };
+    try {
+      const result = run();
+      return {
+        result,
+        reads: spies.read.mock.calls.filter(inLedger).map(call => String(call[0]).slice(ledgerDir.length + 1)),
+        readdirs: spies.readdir.mock.calls.filter(inLedger).length,
+        writes: spies.write.mock.calls.filter(inLedger).length,
+        renames: spies.rename.mock.calls.filter(inLedger).length,
+      };
+    } finally { Object.values(spies).forEach(spy => spy.mockRestore()); }
+  }
 
-  it('is one small-JSON read-modify-write: no SQL statement, well under a health probe, on a ledger of 3000 requests', () => {
+  it('is one small-JSON read-modify-write, however many requests the ledger holds: no SQL statement, no folder listing, no scan of the 3000 progress files', () => {
     bigLedger();
     const anchor = key('big-7'), id = groupIdFor(anchor);
     const placement = {
@@ -378,20 +395,24 @@ describe('what the main thread pays for a ledger change', () => {
       { kind: 'story', now: NOW, validated: { narrative: 'Under way.', preferences: [] } },
     ];
     const witness = watchMainThreadStatements({ maxSqlMs: 0 });
-    const timings = new Map<string, number>();
-    const replies: unknown[] = [];
-    for (const op of ops) {
-      const startedAt = performance.now();
-      replies.push(applyLedgerWrite(ledgerDir, op));
-      timings.set(op.kind, performance.now() - startedAt);
-    }
+    const io = new Map<string, ReturnType<typeof ledgerIo<unknown>>>();
+    for (const op of ops) io.set(op.kind, ledgerIo(() => applyLedgerWrite(ledgerDir, op)));
     const main = witness.finish();
     // EXECUTION: every change was applied (done), and the watch was live (its canary was seen), so zero statements means none ran.
-    expect(replies.every(reply => 'done' in (reply as object))).toBe(true);
+    expect([...io.values()].every(entry => 'done' in (entry.result as object))).toBe(true);
     expect(main.total).toBe(0);
     expect(main.seen).toEqual([]);
     expect(main.problem).toBeNull();
-    for (const [kind, ms] of timings) expect({ kind, ms: ms < BUDGET_MS }).toEqual({ kind, ms: true });
+    // Per change: the files it must merge with are read (never a listing, which is how readLedger finds all 3000 progress reviews), and
+    // exactly one file is written, through a temp name renamed into place. Every change reads at least one file, so a spy gone blind fails here.
+    const files = (kind: string) => io.get(kind)!;
+    expect(files('place').reads).toEqual(['request-groups.json']);
+    expect(files('apply').reads).toEqual(['request-groups.json']);
+    expect(files('progress').reads.sort()).toEqual([`progress/${id}.json`, 'request-groups.json']);
+    expect(files('story').reads).toEqual(['story.json']);
+    for (const kind of ['place', 'apply', 'progress', 'story']) {
+      expect({ kind, readdirs: files(kind).readdirs, writes: files(kind).writes, renames: files(kind).renames }).toEqual({ kind, readdirs: 0, writes: 1, renames: 1 });
+    }
     expect(readLedger(ledgerDir).progress[id]).toMatchObject({ state: 'in-progress', percent: 90 });
   });
 });
