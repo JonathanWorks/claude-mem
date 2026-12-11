@@ -60,10 +60,101 @@ export function readViewerTemplateStyles(): string {
 export interface OwnedChrome {
   readonly process: ReturnType<typeof Bun.spawn>;
   readonly profileDirectory: string;
-  /** Kills Chrome (SIGKILL if SIGTERM is ignored) and removes its profile. Safe to call twice. */
+  /**
+   * Asks Chrome to quit through the DevTools protocol (Browser.close), then
+   * falls back to SIGTERM and SIGKILL, and removes the profile. A clean quit
+   * matters on macOS: Chrome removes its ~1.4 GB code_sign_clone copy only
+   * then, and a signal leaves it behind. Safe to call twice; concurrent and
+   * repeated calls share one shutdown.
+   */
   close(): Promise<void>;
 }
 
+/** Budget for the Browser.close shutdown (waiting for the port plus Chrome exiting) before signals are used. */
+const CLEAN_EXIT_TIMEOUT_MS = 3000;
+/** How long Chrome gets to honor SIGTERM before SIGKILL. */
+const SIGKILL_AFTER_MS = 5000;
+
+type BunChild = ReturnType<typeof Bun.spawn>;
+
+const hasExited = (child: BunChild): boolean => child.exitCode !== null || child.signalCode !== null;
+
+/** Resolves true once `child` exits, or false after `milliseconds`; the timer never outlives the call. */
+async function waitForExit(child: BunChild, milliseconds: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      child.exited.then(() => true),
+      new Promise<boolean>(resolveTimeout => { timer = setTimeout(() => resolveTimeout(false), milliseconds); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+/**
+ * Polls the profile's DevToolsActivePort file (Chrome writes the port on line 1
+ * and the browser target path on line 2). Returns null on timeout, or as soon
+ * as `child` has exited, since a dead browser will never write it.
+ */
+async function readDevToolsActivePort(profileDirectory: string, timeoutMs: number, child?: BunChild):
+  Promise<{ port: string; browserPath?: string } | null> {
+  const portFile = join(profileDirectory, 'DevToolsActivePort');
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    if (child && hasExited(child)) return null;
+    if (existsSync(portFile)) {
+      const [port, browserPath] = readFileSync(portFile, 'utf8').split('\n');
+      if (/^\d+$/.test(port)) return { port, browserPath: browserPath || undefined };
+    }
+    await Bun.sleep(10);
+  }
+  return null;
+}
+
+/** Opens a DevTools socket to the browser target; the socket is closed again if it cannot open within `timeoutMs`. */
+async function openBrowserSocket(endpoint: { port: string; browserPath?: string }, timeoutMs: number): Promise<WebSocket> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let socket: WebSocket | undefined;
+  try {
+    const url = endpoint.browserPath
+      ? `ws://127.0.0.1:${endpoint.port}${endpoint.browserPath}`
+      : (await (await fetch(`http://127.0.0.1:${endpoint.port}/json/version`, { signal: controller.signal })).json()).webSocketDebuggerUrl;
+    const opening = new WebSocket(url);
+    socket = opening;
+    await new Promise<void>((resolveOpen, rejectOpen) => {
+      opening.addEventListener('open', () => resolveOpen(), { once: true });
+      opening.addEventListener('error', () => rejectOpen(new Error('CDP connection failed')), { once: true });
+      controller.signal.addEventListener('abort', () => rejectOpen(new Error('CDP connection timed out')), { once: true });
+    });
+    return opening;
+  } catch (error) {
+    socket?.close();
+    throw error;
+  } finally { clearTimeout(timer); }
+}
+
+/** Browser.close, bounded by CLEAN_EXIT_TIMEOUT_MS. Resolves whether or not Chrome ended up exiting. */
+async function closeBrowserCleanly(child: BunChild, profileDirectory: string): Promise<void> {
+  const deadline = Date.now() + CLEAN_EXIT_TIMEOUT_MS;
+  const remaining = () => Math.max(0, deadline - Date.now());
+  let socket: WebSocket | undefined;
+  try {
+    const endpoint = await readDevToolsActivePort(profileDirectory, CLEAN_EXIT_TIMEOUT_MS, child);
+    if (!endpoint) return;
+    socket = await openBrowserSocket(endpoint, remaining());
+    // Chrome may drop the socket before replying, so the reply is not awaited; the exit is the answer.
+    socket.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+    await waitForExit(child, remaining());
+  } catch {
+    // A hung, crashed or unreachable browser is what the signal fallback in close() is for.
+  } finally { socket?.close(); }
+}
+
+/**
+ * The helper owns --remote-debugging-port=0 (close() needs it, and
+ * connectToPage reads it), so `extraFlags` must not set its own and
+ * `remoteDebugging` is accepted for older callers but has no effect.
+ */
 export function launchChrome(pageUrl: string, options: {
   profilePrefix?: string; extraFlags?: string[]; remoteDebugging?: boolean;
 } = {}): OwnedChrome {
@@ -71,24 +162,18 @@ export function launchChrome(pageUrl: string, options: {
   const profileDirectory = mkdtempSync(join(tmpdir(), options.profilePrefix ?? 'claude-mem-browser-'));
   const child = Bun.spawn([chromeExecutablePath, '--headless', '--no-sandbox', '--disable-gpu',
     '--disable-background-networking', '--no-first-run', ...(options.extraFlags ?? []),
-    ...(options.remoteDebugging ? ['--remote-debugging-port=0'] : []),
+    '--remote-debugging-port=0',
     `--user-data-dir=${profileDirectory}`, pageUrl], { stdout: 'ignore', stderr: 'ignore' });
-  return {
-    process: child, profileDirectory,
-    async close() {
+  const shutdown = async () => {
+    if (!hasExited(child)) await closeBrowserCleanly(child, profileDirectory);
+    if (!hasExited(child)) {
       child.kill();
-      // SIGKILL after 5 s if Chrome ignores SIGTERM. The timer is cleared once
-      // Chrome exits so it never keeps the test process alive.
-      let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
-      const exitedInTime = await Promise.race([
-        child.exited.then(() => true),
-        new Promise<boolean>(resolveTimeout => { sigkillTimer = setTimeout(() => resolveTimeout(false), 5000); }),
-      ]);
-      clearTimeout(sigkillTimer);
-      if (!exitedInTime) { child.kill('SIGKILL'); await child.exited; }
-      rmSync(profileDirectory, { recursive: true, force: true, maxRetries: 3 });
-    },
+      if (!await waitForExit(child, SIGKILL_AFTER_MS)) { child.kill('SIGKILL'); await child.exited; }
+    }
+    rmSync(profileDirectory, { recursive: true, force: true, maxRetries: 3 });
   };
+  let closing: Promise<void> | undefined;
+  return { process: child, profileDirectory, close: () => closing ??= shutdown() };
 }
 
 /** Resolves with `promise`, or rejects with `message` after `milliseconds`. */
@@ -110,16 +195,11 @@ export interface DevToolsPage {
   close(): void;
 }
 
-/** Connects to the page Chrome opened at `pageUrl`; Chrome must have been launched with `remoteDebugging`. */
+/** Connects to the page Chrome opened at `pageUrl`; Chrome must have been started by `launchChrome`. */
 export async function connectToPage(chrome: OwnedChrome, pageUrl: string): Promise<DevToolsPage> {
-  const deadline = Date.now() + 10000;
-  const portFile = join(chrome.profileDirectory, 'DevToolsActivePort');
-  let port = '';
-  while (!/^\d+$/.test(port)) {
-    if (Date.now() > deadline) throw new Error('Owned browser did not start');
-    if (existsSync(portFile)) port = readFileSync(portFile, 'utf8').split('\n')[0];
-    if (!/^\d+$/.test(port)) await Bun.sleep(10);
-  }
+  const endpoint = await readDevToolsActivePort(chrome.profileDirectory, 10000, chrome.process);
+  if (!endpoint) throw new Error('Owned browser did not start');
+  const { port } = endpoint;
   const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
   const target = targets.find((entry: any) => entry.type === 'page' && entry.url === pageUrl);
   if (!target) throw new Error('Owned browser page was not found');
