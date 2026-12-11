@@ -8,3 +8,30 @@ typecheck = "scripts/wt-gate-typecheck.sh"
 
 [[pre-merge]]
 fast-tests = "scripts/wt-gate-fast-tests.sh"
+
+# Publish through a reviewed PR into pwm (never a direct push to pwm), the same
+# flow brainwrap uses. The target is pinned to `pwm`: wt's detected default
+# branch in this fork is upstream's `main`, so {{ default_branch }} would open
+# PRs against the wrong base. `gh` is pinned to the fork with -R for the same
+# reason (the upstream remote is a different repository).
+[pre-remove]
+push-and-pr = """
+git push -u origin {{ branch }} 2>/dev/null || true
+EXISTING=$(gh pr list -R JonathanWorks/claude-mem --head {{ branch }} --base pwm --state open --json number --jq '.[0].number' 2>/dev/null)
+if [ -n "$EXISTING" ]; then
+    gh pr merge "$EXISTING" -R JonathanWorks/claude-mem --merge --delete-branch 2>/dev/null || true
+else
+    PR_URL=$(gh pr create -R JonathanWorks/claude-mem --base pwm --head {{ branch }} \
+        --title "$(git log --format='%s' -1 {{ branch }})" \
+        --body "Merged locally via worktrunk with pre-merge gates." 2>/dev/null)
+    if [ -n "$PR_URL" ]; then
+        PR_NUM=$(echo "$PR_URL" | grep -o '[0-9]*$')
+        gh pr merge "$PR_NUM" -R JonathanWorks/claude-mem --merge --delete-branch 2>/dev/null || true
+    fi
+fi
+"""
+
+[post-merge]
+sync = """
+git fetch origin && git pull origin pwm 2>/dev/null || true
+"""
