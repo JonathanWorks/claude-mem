@@ -1,25 +1,23 @@
 /**
- * Foreign-Python isolation for uvx-spawned children (#3552).
+ * Foreign-Python isolation for the children that run claude-mem's chroma-mcp venv (#3552).
  *
- * `uvx --python 3.13` builds its own ephemeral environment, but CPython still
- * honours the ambient interpreter variables it inherits. When claude-mem's
- * worker is started from an activated venv or a conda shell, the chroma-mcp
- * child inherits that foreign prefix and imports the OUTER interpreter's
- * site-packages on top of uv's. The usual result is a numpy ABI clash
- * (`numpy.dtype size changed`) raised during chromadb import — which surfaces
- * as semantic sync stopping *silently*, because the failure happens in the
- * subprocess before the MCP handshake completes.
+ * CPython honours the ambient interpreter variables it inherits. When claude-mem's worker is
+ * started from an activated venv or a conda shell, a chroma-mcp child inherits that foreign prefix
+ * and imports the OUTER interpreter's site-packages on top of its own. The usual result is a numpy
+ * ABI clash (`numpy.dtype size changed`) raised during chromadb import — which surfaces as semantic
+ * sync stopping *silently*, because the failure happens in the subprocess before the MCP handshake
+ * completes. The same env guards the `uv venv` / `uv pip sync` provisioning children, so uv picks
+ * the interpreter `--python` names rather than the shell's.
  *
- * Stripping these five is the whole fix: uv then resolves the interpreter and
- * its search path itself, which is what `--python` already promised.
+ * Stripping these five is the whole fix. (The file keeps its `uvx-env` name from when `uvx` was
+ * the launcher.)
  *
- * Kept as one exported rule rather than duplicated inline so the uvx env
- * builders cannot drift apart (they already had two parallel PATH
- * implementations).
+ * Kept as one exported rule rather than duplicated inline so the env builders cannot drift apart
+ * (they already had two parallel PATH implementations).
  */
 
 /**
- * Ambient interpreter/prefix variables that must never reach a uvx child.
+ * Ambient interpreter/prefix variables that must never reach a chroma-mcp or uv child.
  *
  * - VIRTUAL_ENV / CONDA_PREFIX / CONDA_DEFAULT_ENV: mark an activated outer
  *   environment; uv and CPython both consult them to locate a prefix.

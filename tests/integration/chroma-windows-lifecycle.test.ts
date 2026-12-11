@@ -8,7 +8,7 @@
  * disposeCurrentSubprocess() -> killProcessTree(), which is `taskkill /T /F`
  * on Windows — so a manager-only create/add/query/stop round trip cannot
  * demonstrate the #3482 bug. The single-PID kill that actually orphans the
- * uvx -> uv -> python chain lives in the WORKER RECYCLE path
+ * launcher -> python chain lives in the WORKER RECYCLE path
  * (ensureWorkerRunning in src/shared/worker-utils.ts), and that is exercised
  * by worker-recycle-windows.test.ts, which IS the fail-on-main gate.
  *
@@ -30,7 +30,7 @@ import path from 'path';
 const RUN_CHROMA = process.env.CLAUDE_MEM_TEST_CHROMA === '1';
 const RUN_POLLUTED = process.env.CLAUDE_MEM_TEST_CHROMA_POLLUTED_ENV === '1';
 
-// A cold uvx resolve + chromadb build is minutes, not seconds, on a cold CI
+// A cold uv venv build + chromadb install is minutes, not seconds, on a cold CI
 // cache. The suite-level bun --timeout in CI must exceed this.
 const ROUND_TRIP_TIMEOUT_MS = 600_000;
 
@@ -118,19 +118,27 @@ describe.if(RUN_CHROMA)('ChromaMcpManager teardown reaps the whole tree', () => 
   });
 
   // Regression cover for the teardown reorder. Graceful-first close means the
-  // direct child (uvx) can exit before we escalate, so the ONLY thing that
-  // still reaches uv -> python -> chroma-mcp is the descendant set captured
-  // before the close. When that enumeration returned [] — as the pgrep-based
-  // walk did on Windows — the escalation was skipped, the re-scan found
-  // nothing, and the chain was orphaned by the very manager this work exists
-  // to fix. Nothing in the suite could see that, which is why this exists.
+  // direct child can exit before we escalate, so the ONLY thing that still
+  // reaches the rest of the tree is the descendant set captured before the
+  // close. When that enumeration returned [] — as the pgrep-based walk did on
+  // Windows — the escalation was skipped, the re-scan found nothing, and the
+  // tree was orphaned by the very manager this work exists to fix. Nothing in
+  // the suite could see that, which is why this exists.
   //
-  // Runs on every platform. On Windows it is the direct guard on the CIM
-  // enumeration path; on POSIX it guards the pgrep path and the reap.
+  // The shape of the tree depends on the platform, because chroma-mcp now runs
+  // from claude-mem's own venv with no uvx in front of it:
+  //   - Windows: Scripts\chroma-mcp.exe is a launcher that spawns python.exe,
+  //     so the root has at least one descendant and the CIM enumeration path
+  //     must find it.
+  //   - POSIX: bin/chroma-mcp is a script whose interpreter line execs python,
+  //     so the tree is ONE process and there are no descendants.
+  // The invariant on every platform: after stop() the root and every
+  // descendant recorded while it was alive are gone.
   it('leaves no orphaned descendants after stop()', async () => {
     const { ChromaMcpManager } = await import('../../src/services/sync/ChromaMcpManager.js');
     const { getSupervisor } = await import('../../src/supervisor/index.js');
     const { collectDescendantPids } = await import('../../src/shared/kill-process-tree.js');
+    const { captureProcessStartToken, isPidAlive } = await import('../../src/supervisor/process-registry.js');
     const { snapshotDescendants, survivingProcesses, describeProcesses } = await import(
       './helpers/process-tree.js'
     );
@@ -147,15 +155,23 @@ describe.if(RUN_CHROMA)('ChromaMcpManager teardown reaps the whole tree', () => 
       expect(record?.pid).toBeGreaterThan(0);
       const rootPid = record!.pid;
 
-      // The PRODUCTION enumeration must see the chain. This is the assertion
-      // that fails outright on a platform where collectDescendantPids cannot
-      // enumerate — the exact shape of the Windows regression.
+      // The root must be recorded WITH identity while it is alive: it is the
+      // only member of the tree on POSIX, and a bare pid could be reused.
+      const rootToken = captureProcessStartToken(rootPid);
+      expect(isPidAlive(rootPid)).toBe(true);
+
+      // The PRODUCTION enumeration and the independent helper must agree on
+      // the platform's tree shape. On Windows the launcher spawns python.exe,
+      // so an empty view is the exact shape of the CIM-enumeration regression.
       const productionView = await collectDescendantPids(rootPid);
-      expect(productionView.length).toBeGreaterThan(0);
+      const descendants = snapshotDescendants(rootPid);
+      if (process.platform === 'win32') {
+        expect(productionView.length).toBeGreaterThan(0);
+        expect(descendants.length).toBeGreaterThan(0);
+      }
 
       // Independent snapshot via the test helper, with identity captured.
-      snapshot = snapshotDescendants(rootPid);
-      expect(snapshot.length).toBeGreaterThan(0);
+      snapshot = [{ pid: rootPid, startToken: rootToken, name: 'chroma-mcp' }, ...descendants];
     } finally {
       await ChromaMcpManager.reset();
     }
@@ -170,7 +186,7 @@ describe.if(RUN_CHROMA)('ChromaMcpManager teardown reaps the whole tree', () => 
 
     expect(
       survivors.length === 0,
-      `chroma-mcp descendants survived manager teardown: ${describeProcesses(survivors)}`
+      `chroma-mcp root or descendants survived manager teardown: ${describeProcesses(survivors)}`
     ).toBe(true);
   }, ROUND_TRIP_TIMEOUT_MS);
 });
@@ -181,7 +197,7 @@ describe.if(RUN_CHROMA && RUN_POLLUTED)('chroma-mcp with a hostile ambient Pytho
   beforeAll(() => {
     assertIsolatedDataDir();
 
-    // Exactly the shape of an activated venv / conda shell. Unsanitized, uvx's
+    // Exactly the shape of an activated venv / conda shell. Unsanitized, the venv's
     // child imports this interpreter's site-packages on top of uv's and dies
     // during chromadb import — silently, before the MCP handshake.
     const pollution: Record<string, string> = {

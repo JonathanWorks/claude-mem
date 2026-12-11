@@ -81,6 +81,7 @@ mock.module('../../../src/shared/paths.js', () => ({
   USER_SETTINGS_PATH: '/tmp/fake-settings.json',
   paths: {
     chroma: () => chromaDataDir,
+    chromaMcpVenvs: () => path.join(path.dirname(chromaDataDir), 'chroma-mcp'),
     combinedCerts: () => '/tmp/fake-combined-certs.pem',
   },
 }));
@@ -111,7 +112,7 @@ mock.module('child_process', () => {
 import { ChromaMcpManager } from '../../../src/services/sync/ChromaMcpManager.js';
 
 afterAll(() => {
-  ChromaMcpManager.setUvxAvailabilityProbeForTesting(null);
+  ChromaMcpManager.setVenvProvisionerForTesting(null);
   mock.module('../../../src/shared/SettingsDefaultsManager.js', () => realSettingsSnapshot);
   mock.module('../../../src/shared/paths.js', () => realPathsSnapshot);
   mock.module('../../../src/utils/logger.js', () => realLoggerSnapshot);
@@ -123,21 +124,14 @@ afterAll(() => {
   mock.module('@modelcontextprotocol/sdk/client/index.js', () => realSdkClientIndexSnapshot);
 });
 
-function expectLauncherPrefixBeforeMode(args: string[], mode: 'http' | 'persistent') {
-  const fromIdx = args.indexOf('--from');
-  expect(fromIdx).toBeGreaterThan(-1);
-  expect(args[fromIdx + 1]).toBe('chroma-mcp==0.2.6');
-  expect(args[fromIdx + 2]).toBe('chroma-mcp');
-  expect(args[fromIdx + 3]).toBe('--client-type');
-  expect(args[fromIdx + 4]).toBe(mode);
-  expect(args.filter(arg => arg === 'chromadb==1.5.9')).toHaveLength(1);
-  expect(args.slice(0, fromIdx)).toEqual([
-    '--python', '3.13',
-    '--with', 'onnxruntime>=1.20',
-    '--with', 'protobuf<7',
-    '--with', 'chromadb==1.5.9',
-    '--with', 'pydantic<2.14',
-  ]);
+const FAKE_VENV_ENTRY = path.join(os.tmpdir(), 'fake-chroma-mcp-venv', 'bin', 'chroma-mcp');
+
+/** The sidecar runs the venv entry itself, so the args start at the chroma-mcp CLI. */
+function expectChromaCliArgs(args: string[], mode: 'http' | 'persistent') {
+  expect(args.slice(0, 2)).toEqual(['--client-type', mode]);
+  for (const flag of ['--from', '--with', '--python']) {
+    expect(args).not.toContain(flag);
+  }
 }
 
 async function assertSslFlag(sslSetting: string | undefined, expectedValue: string) {
@@ -147,7 +141,8 @@ async function assertSslFlag(sslSetting: string | undefined, expectedValue: stri
   await mgr.callTool('chroma_list_collections', {});
 
   expect(capturedTransportOpts).not.toBeNull();
-  expectLauncherPrefixBeforeMode(capturedTransportOpts!.args, 'http');
+  expect(capturedTransportOpts!.command).toBe(FAKE_VENV_ENTRY);
+  expectChromaCliArgs(capturedTransportOpts!.args, 'http');
   const sslIdx = capturedTransportOpts!.args.indexOf('--ssl');
   expect(sslIdx).not.toBe(-1);
   expect(capturedTransportOpts!.args[sslIdx + 1]).toBe(expectedValue);
@@ -161,7 +156,12 @@ describe('ChromaMcpManager SSL flag regression (#1286)', () => {
     chromaDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-mem-chroma-ssl-'));
     capturedTransportOpts = null;
     currentSettings = {};
-    ChromaMcpManager.setUvxAvailabilityProbeForTesting(() => true);
+    ChromaMcpManager.setVenvProvisionerForTesting(async () => ({
+      root: path.dirname(path.dirname(FAKE_VENV_ENTRY)),
+      python: path.join(path.dirname(FAKE_VENV_ENTRY), 'python'),
+      entry: FAKE_VENV_ENTRY,
+      lockHash: 'fakehash0123456a',
+    }));
     mgr = ChromaMcpManager.getInstance();
   });
 
@@ -192,41 +192,24 @@ describe('ChromaMcpManager SSL flag regression (#1286)', () => {
     expect(capturedTransportOpts).not.toBeNull();
     const args = capturedTransportOpts!.args;
     expect(args).not.toContain('--ssl');
-    expectLauncherPrefixBeforeMode(args, 'persistent');
+    expectChromaCliArgs(args, 'persistent');
     expect(args).toContain('--client-type');
     expect(args[args.indexOf('--client-type') + 1]).toBe('persistent');
   });
 
-  it('pins chromadb exactly once before --from in remote and local modes', async () => {
+  it('launches the same venv entry in remote and local modes', async () => {
     currentSettings = { CLAUDE_MEM_CHROMA_MODE: 'remote' };
     await mgr.callTool('chroma_list_collections', {});
-    expectLauncherPrefixBeforeMode(capturedTransportOpts!.args, 'http');
+    expect(capturedTransportOpts!.command).toBe(FAKE_VENV_ENTRY);
+    expectChromaCliArgs(capturedTransportOpts!.args, 'http');
 
     await ChromaMcpManager.reset();
     capturedTransportOpts = null;
     currentSettings = { CLAUDE_MEM_CHROMA_MODE: 'local' };
     mgr = ChromaMcpManager.getInstance();
     await mgr.callTool('chroma_list_collections', {});
-    expectLauncherPrefixBeforeMode(capturedTransportOpts!.args, 'persistent');
-  });
-
-  it('caps pydantic below 2.14 before --from in remote and local modes (#4593)', async () => {
-    // chroma-mcp 0.2.6 pins mcp 1.6.0, which imports a private pydantic
-    // symbol that pydantic 2.14.0 removed; without the cap the child dies on import.
-    for (const [mode, clientType] of [['remote', 'http'], ['local', 'persistent']] as const) {
-      await ChromaMcpManager.reset();
-      capturedTransportOpts = null;
-      currentSettings = { CLAUDE_MEM_CHROMA_MODE: mode };
-      mgr = ChromaMcpManager.getInstance();
-      await mgr.callTool('chroma_list_collections', {});
-
-      const args = capturedTransportOpts!.args;
-      const capIdx = args.indexOf('pydantic<2.14');
-      expect(capIdx).toBeGreaterThan(0);
-      expect(args[capIdx - 1]).toBe('--with');
-      expect(capIdx).toBeLessThan(args.indexOf('--from'));
-      expect(args[args.indexOf('--client-type') + 1]).toBe(clientType);
-    }
+    expect(capturedTransportOpts!.command).toBe(FAKE_VENV_ENTRY);
+    expectChromaCliArgs(capturedTransportOpts!.args, 'persistent');
   });
 
   it('uses a unique per-test data dir, never a shared fixed path (brw-y1u0jv)', async () => {

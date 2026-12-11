@@ -148,6 +148,7 @@ export const paths = {
   pendingRestore: () => join(DATA_DIR, 'backups', 'restore-pending.json'),
   lastRestore: () => join(DATA_DIR, 'backups', 'last-restore.json'),
   chroma: () => join(DATA_DIR, 'chroma'),
+  chromaMcpVenvs: () => join(DATA_DIR, 'chroma-mcp'),
   combinedCerts: () => join(DATA_DIR, 'combined_certs.pem'),
   transcriptsConfig: () => join(DATA_DIR, 'transcript-watch.json'),
   transcriptsState: () => join(DATA_DIR, 'transcript-watch-state.json'),

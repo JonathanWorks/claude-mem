@@ -32,6 +32,7 @@ const originalPrewarmTimeout = process.env.CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS;
 const originalUvCacheDir = process.env.UV_CACHE_DIR;
 const tempRoots: string[] = [];
 let mockedChromaDir = '';
+let mockedVenvBaseDir = '';
 let mockedCombinedCertPath = '';
 let mockedSettings: Record<string, string> = {};
 
@@ -39,6 +40,7 @@ function resetMockedChromaPaths(): void {
   const root = mkdtempSync(path.join(os.tmpdir(), 'claude-mem-chroma-manager-'));
   tempRoots.push(root);
   mockedChromaDir = path.join(root, 'chroma');
+  mockedVenvBaseDir = path.join(root, 'chroma-mcp');
   mockedCombinedCertPath = path.join(root, 'combined-certs.pem');
 }
 
@@ -49,7 +51,7 @@ resetMockedChromaPaths();
 // Hypothesis under test: prior to the fix, ChromaMcpManager could leak its
 // chroma-mcp subprocess tree on every reconnect / transport error, accumulating
 // 20+ instances per session on Linux because the MCP SDK's transport.close()
-// only signals the direct child (uvx). The fix routes every "abandon current
+// only signals the direct child. The fix routes every "abandon current
 // transport" path through disposeCurrentSubprocess(), which tree-kills via
 // killProcessTree() before nulling the handles.
 
@@ -188,6 +190,7 @@ mock.module('../../../src/shared/paths.js', () => ({
   USER_SETTINGS_PATH: '/tmp/fake-settings.json',
   paths: {
     chroma: () => mockedChromaDir,
+    chromaMcpVenvs: () => mockedVenvBaseDir,
     combinedCerts: () => mockedCombinedCertPath,
   },
 }));
@@ -224,13 +227,28 @@ mock.module('../../../src/utils/logger.js', () => ({
 const killTreeCalls: number[] = [];
 const deadPids = new Set<number>();
 let execSyncCalls = 0;
+/** Every execFileSync (the certifi probe), with a sequence number to order it against provisioning. */
+const execFileSyncCalls: Array<{ command: string; args: string[]; seq: number }> = [];
+let callSequence = 0;
+/** Every venv provision the manager asked for; the real one would run uv. */
+const provisionCalls: Array<{ env: Record<string, string>; seq: number }> = [];
+let provisionBehavior: ((env: Record<string, string>) => Promise<ChromaMcpVenv>) | null = null;
+function fakeVenv(): ChromaMcpVenv {
+  const root = path.join(mockedVenvBaseDir, 'fakehash0123456a');
+  return {
+    root,
+    python: path.join(root, 'bin', 'python'),
+    entry: path.join(root, 'bin', 'chroma-mcp'),
+    lockHash: 'fakehash0123456a',
+  };
+}
 const prewarmSpawnCalls: Array<{
   command: string;
   args: string[];
   child: FakeChildProcess;
   env?: Record<string, string>;
 }> = [];
-let prewarmSpawnBehavior: 'success' | 'timeout' | 'failure' | 'pending' = 'success';
+let prewarmSpawnBehavior: 'success' | 'timeout' | 'failure' | 'pending' | 'spawn-error' | 'signal-kill' = 'success';
 let prewarmStdout = '';
 let prewarmStderr = '';
 let releasePendingPrewarm: (() => void) | null = null;
@@ -300,6 +318,10 @@ mock.module('child_process', () => {
           child.finish(0);
         } else if (prewarmSpawnBehavior === 'failure') {
           child.finish(1);
+        } else if (prewarmSpawnBehavior === 'signal-kill') {
+          child.finish(null, 'SIGKILL');
+        } else if (prewarmSpawnBehavior === 'spawn-error') {
+          child.emit('error', Object.assign(new Error('spawn EAGAIN'), { code: 'EAGAIN' }));
         } else if (prewarmSpawnBehavior === 'pending') {
           releasePendingPrewarm = () => child.finish(0);
         }
@@ -322,6 +344,10 @@ mock.module('child_process', () => {
     execSync: () => {
       execSyncCalls += 1;
       return '';
+    },
+    execFileSync: (command: string, args: string[]) => {
+      execFileSyncCalls.push({ command, args, seq: (callSequence += 1) });
+      throw new Error('no certifi in the fake venv');
     },
   };
 });
@@ -366,6 +392,7 @@ process.kill = stubbedProcessKill;
 
 import { ChromaMcpManager } from '../../../src/services/sync/ChromaMcpManager.js';
 import { ChromaUnavailableError } from '../../../src/services/worker/search/errors.js';
+import { ChromaMcpVenvError, type ChromaMcpVenv } from '../../../src/services/sync/chroma-mcp-venv.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import {
   getDependencyStatus,
@@ -373,7 +400,7 @@ import {
 } from '../../../src/shared/dependency-health.js';
 
 afterAll(() => {
-  ChromaMcpManager.setUvxAvailabilityProbeForTesting(null);
+  ChromaMcpManager.setVenvProvisionerForTesting(null);
   ChromaMcpManager.setChildExitWaitTimeoutsForTesting(null);
   process.kill = realProcessKill;
   if (originalPrewarmTimeout === undefined) {
@@ -418,6 +445,8 @@ function resetState(): void {
   deadPids.clear();
   logEntries.length = 0;
   execSyncCalls = 0;
+  execFileSyncCalls.length = 0;
+  callSequence = 0;
   nextFakePid = 100_000;
   prewarmSpawnBehavior = 'success';
   prewarmStdout = '';
@@ -435,7 +464,13 @@ function resetState(): void {
   // Point uv's build-scratch sweep at a private, empty cache dir so a failed
   // prewarm never sweeps the real machine's ~/.cache/uv during tests (#4108).
   process.env.UV_CACHE_DIR = path.join(path.dirname(mockedChromaDir), 'uv-cache');
-  ChromaMcpManager.setUvxAvailabilityProbeForTesting(() => true);
+  provisionCalls.length = 0;
+  provisionBehavior = null;
+  ChromaMcpManager.setVenvProvisionerForTesting(async env => {
+    provisionCalls.push({ env, seq: (callSequence += 1) });
+    if (provisionBehavior) return provisionBehavior(env);
+    return fakeVenv();
+  });
   // The fake chroma-mcp children never exit on close() (nor a prewarm killed
   // with prewarmKillEmitsClose=false), so teardown always runs out the wait
   // and takes the escalation path; a short bound keeps that path without the 1s.
@@ -516,16 +551,22 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(prewarmSpawnCalls.length).toBe(1);
   });
 
-  it('prewarms with the pydantic cap that chroma-mcp 0.2.6 needs (#4593)', async () => {
+  it('launches the venv entry directly: no uvx, no --with/--from, chroma args only', async () => {
     const mgr = ChromaMcpManager.getInstance();
     await mgr.callTool('chroma_list_collections', { limit: 1 });
 
-    const prewarmArgs = prewarmSpawnCalls[0]!.args;
-    const capIdx = prewarmArgs.indexOf('pydantic<2.14');
-    expect(capIdx).toBeGreaterThan(0);
-    expect(prewarmArgs[capIdx - 1]).toBe('--with');
-    expect(capIdx).toBeLessThan(prewarmArgs.indexOf('--from'));
-    expect(prewarmArgs.at(-1)).toBe('--help');
+    const entry = fakeVenv().entry;
+    // EXECUTION witness: the provisioner was entered, and exactly once.
+    expect(provisionCalls.length).toBe(1);
+    expect(prewarmSpawnCalls[0]!.command).toBe(entry);
+    expect(prewarmSpawnCalls[0]!.args).toEqual(['--help']);
+    const transport = transportInstances[0]!;
+    expect(transport.opts.command).toBe(entry);
+    expect(transport.opts.args.slice(0, 2)).toEqual(['--client-type', 'persistent']);
+    for (const arg of [...prewarmSpawnCalls[0]!.args, ...transport.opts.args]) {
+      expect(['uvx', 'uv', '--with', '--from', '--python']).not.toContain(arg);
+    }
+    expect(transport.opts.args.at(-1)).toBe(mockedChromaDir.replace(/\\/g, '/'));
   });
 
   it('onclose cleanup carries the spawn-time identity token, not self-capture', async () => {
@@ -555,7 +596,7 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(Object.prototype.hasOwnProperty.call(cleanupCall!.options!, 'expectedStartToken')).toBe(true);
   });
 
-  it('never passes a foreign Python interpreter to the uvx child (#3552)', async () => {
+  it('never passes a foreign Python interpreter to the chroma-mcp or provisioning child (#3552)', async () => {
     // Pollute the ambient env exactly as an activated venv / conda shell would.
     const polluted = {
       VIRTUAL_ENV: '/home/u/.venvs/proj',
@@ -574,12 +615,15 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
       const mgr = ChromaMcpManager.getInstance();
       await mgr.callTool('chroma_list_collections', { limit: 1 });
 
-      // This is the env handed to the real uvx spawn, not a reconstruction.
+      // This is the env handed to the real prewarm spawn, not a reconstruction.
       const spawnEnv = prewarmSpawnCalls[0]?.env;
       expect(spawnEnv).toBeDefined();
+      const provisionEnv = provisionCalls[0]?.env;
+      expect(provisionEnv).toBeDefined();
 
       for (const key of Object.keys(polluted)) {
         expect(spawnEnv?.[key]).toBeUndefined();
+        expect(provisionEnv?.[key]).toBeUndefined();
       }
       // The strip must not have taken the rest of the env with it.
       expect(spawnEnv?.ANONYMIZED_TELEMETRY).toBe('false');
@@ -1123,7 +1167,7 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(mgr.getCrashState()).toMatchObject({ count: 0, lastExit: null });
   });
 
-  it('stop() during a hanging prewarm does not record uvx unavailable or apply reconnect backoff', async () => {
+  it('stop() during a hanging prewarm does not record uv unavailable or apply reconnect backoff', async () => {
     process.env.CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS = '25';
     prewarmSpawnBehavior = 'timeout';
     prewarmKillEmitsClose = false;
@@ -1144,7 +1188,7 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(transportCount).toBe(0);
     expect(getDependencyStatus('uvx')).toBeNull();
     expect(mgr.getCrashState().count).toBe(0);
-    expect(logEntries.some(entry => entry.message === 'chroma-mcp uvx prewarm failed')).toBe(false);
+    expect(logEntries.some(entry => entry.message === 'chroma-mcp prewarm failed')).toBe(false);
 
     prewarmSpawnBehavior = 'success';
     prewarmKillEmitsClose = true;
@@ -1238,12 +1282,15 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(readFileSync(chromaStoreRecordPath(), 'utf-8')).toBe(before);
   });
 
-  it('classifies missing uvx before spawning chroma-mcp transport', async () => {
-    ChromaMcpManager.setUvxAvailabilityProbeForTesting(() => false);
+  it('classifies uv missing with no valid venv before spawning chroma-mcp', async () => {
+    provisionBehavior = async () => {
+      throw new ChromaMcpVenvError('uv-missing', 'uv executable not found; claude-mem needs uv once to build the chroma-mcp environment');
+    };
     const mgr = ChromaMcpManager.getInstance();
 
-    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('uvx executable not found');
+    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('uv executable not found');
 
+    expect(provisionCalls.length).toBe(1);
     expect(transportInstances.length).toBe(0);
     expect(transportCount).toBe(0);
     expect(prewarmSpawnCalls.length).toBe(0);
@@ -1253,27 +1300,57 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     });
   });
 
-  it('checks uvx availability before macOS certificate discovery can invoke uvx', async () => {
-    Object.defineProperty(process, 'platform', { value: 'darwin' });
-    ChromaMcpManager.setUvxAvailabilityProbeForTesting(() => false);
+  it('a missing uv never counts toward the breaker, so installing uv recovers at once', async () => {
+    provisionBehavior = async () => {
+      throw new ChromaMcpVenvError('uv-missing', 'uv executable not found');
+    };
     const mgr = ChromaMcpManager.getInstance();
+    for (let attempt = 0; attempt < 7; attempt += 1) {
+      (mgr as unknown as { lastConnectionFailureTimestamp: number }).lastConnectionFailureTimestamp = 0;
+      await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('uv executable not found');
+    }
+    // Every attempt reached the provisioner: no cooldown ever opened.
+    expect(provisionCalls.length).toBe(7);
+    expect(mgr.getCrashState().prewarm).toEqual({ consecutiveFailures: 0, state: 'ok' });
 
-    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('uvx executable not found');
-
-    expect(transportInstances.length).toBe(0);
-    expect(prewarmSpawnCalls.length).toBe(0);
-    expect(execSyncCalls).toBe(0);
+    provisionBehavior = null;
+    (mgr as unknown as { lastConnectionFailureTimestamp: number }).lastConnectionFailureTimestamp = 0;
+    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    expect(getDependencyStatus('uvx')).toBeNull();
   });
 
-  it('clears stale uvx dependency status after successful availability preflight', async () => {
-    ChromaMcpManager.setUvxAvailabilityProbeForTesting(() => false);
+  it('runs certifi discovery with the venv python, and only after provisioning succeeded', async () => {
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    provisionBehavior = async () => {
+      throw new ChromaMcpVenvError('uv-missing', 'uv executable not found');
+    };
     const mgr = ChromaMcpManager.getInstance();
 
-    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('uvx executable not found');
+    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('uv executable not found');
+    expect(provisionCalls.length).toBe(1);
+    expect(execFileSyncCalls.length).toBe(0);
+    expect(execSyncCalls).toBe(0);
+
+    await ChromaMcpManager.reset();
+    provisionBehavior = null;
+    await ChromaMcpManager.getInstance().callTool('chroma_list_collections', { limit: 1 });
+    expect(execFileSyncCalls.length).toBe(1);
+    expect(execFileSyncCalls[0]!.command).toBe(fakeVenv().python);
+    expect(execFileSyncCalls[0]!.args).toEqual(['-c', 'import certifi; print(certifi.where())']);
+    expect(execFileSyncCalls[0]!.seq).toBeGreaterThan(provisionCalls.at(-1)!.seq);
+  });
+
+  it('clears stale uv dependency status after a successful provision', async () => {
+    provisionBehavior = async () => {
+      throw new ChromaMcpVenvError('uv-missing', 'uv executable not found');
+    };
+    const mgr = ChromaMcpManager.getInstance();
+
+    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('uv executable not found');
     expect(getDependencyStatus('uvx')?.kind).toBe('vector_search_unavailable');
 
     await ChromaMcpManager.reset();
-    ChromaMcpManager.setUvxAvailabilityProbeForTesting(() => true);
+    provisionBehavior = null;
     const repairedMgr = ChromaMcpManager.getInstance();
 
     await repairedMgr.callTool('chroma_list_collections', { limit: 1 });
@@ -1296,7 +1373,7 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(transportCount).toBe(0);
     expect(killTreeCalls).toContain(prewarmSpawnCalls[0].child.pid);
 
-    const warning = logEntries.find(entry => entry.message === 'chroma-mcp uvx prewarm failed');
+    const warning = logEntries.find(entry => entry.message === 'chroma-mcp prewarm failed');
     expect(warning?.meta).toMatchObject({
       timeoutMs: 5,
       stdoutTail: 'prewarm stdout before hang',
@@ -1310,22 +1387,7 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
     expect(prewarmSpawnCalls.length).toBe(1);
   });
 
-  it('keeps the MCP 1.6 Pydantic compatibility bound in prewarm and transport launches', async () => {
-    const mgr = ChromaMcpManager.getInstance();
-    await mgr.callTool('chroma_list_collections', { limit: 1 });
-    const prewarmArgs = prewarmSpawnCalls[0].args;
-    const transportArgs = transportInstances[0].opts.args;
-    for (const args of [prewarmArgs, transportArgs]) {
-      expect(args.filter(arg => arg === 'pydantic<2.14')).toHaveLength(1);
-      const compatibilityAt = args.indexOf('pydantic<2.14');
-      expect(args[compatibilityAt - 1]).toBe('--with');
-      expect(compatibilityAt).toBeLessThan(args.indexOf('--from'));
-    }
-    expect(prewarmArgs.slice(0, -1)).toEqual(transportArgs.slice(0, transportArgs.indexOf('chroma-mcp') + 1));
-    expect(prewarmArgs.at(-1)).toBe('--help');
-  });
-
-  it('stops spawning uvx after a burst of consecutive prewarm failures (#4108)', async () => {
+  it('stops provisioning after a burst of consecutive prewarm failures (#4108)', async () => {
     // A broken host fails the prewarm the same way every time; before the
     // circuit breaker the only limiter was the reconnect backoff, so the loop
     // ran roughly once a minute for the worker's whole lifetime. Clear the
@@ -1342,8 +1404,9 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
         .rejects.toBeInstanceOf(ChromaUnavailableError);
     }
 
-    // Five spawns fail, then the breaker opens and no further uvx is spawned.
+    // Five spawns fail, then the breaker opens and nothing further is provisioned or spawned.
     expect(prewarmSpawnCalls.length).toBe(5);
+    expect(provisionCalls.length).toBe(5);
     expect(
       logEntries.some(entry => entry.message === 'chroma-mcp prewarm circuit breaker open, skipping spawn')
     ).toBe(true);
@@ -1450,7 +1513,7 @@ describe('ChromaMcpManager singleton enforcement (#2313)', () => {
         .rejects.toBeInstanceOf(ChromaUnavailableError);
     }
 
-    // Twenty spawns fail, then the breaker latches and no further uvx is spawned.
+    // Twenty spawns fail, then the breaker latches and nothing further is spawned.
     expect(prewarmSpawnCalls.length).toBe(20);
     expect(
       logEntries.some(entry => entry.message === 'chroma-mcp prewarm circuit breaker latched, restart required')
@@ -1966,6 +2029,172 @@ describe('ChromaMcpManager store record (refs #3012)', () => {
     expect(record.clientType).toBe('persistent');
     expect(typeof record.claudeMemVersion).toBe('string');
     expect(record.claudeMemVersion.length).toBeGreaterThan(0);
+  });
+});
+
+describe('ChromaMcpManager venv provisioning (brw-9gqf2c)', () => {
+  beforeEach(async () => {
+    await ChromaMcpManager.reset();
+    resetState();
+  });
+
+  /** A venv whose directory and marker exist on disk, so invalidate/GC act on real files. */
+  function realVenvOnDisk(hash: string): ChromaMcpVenv {
+    const root = path.join(mockedVenvBaseDir, hash);
+    mkdirSync(path.join(root, 'bin'), { recursive: true });
+    writeFileSync(path.join(root, '.claude-mem-venv.json'), '{}');
+    return { root, python: path.join(root, 'bin', 'python'), entry: path.join(root, 'bin', 'chroma-mcp'), lockHash: hash };
+  }
+
+  /** A uv the real provisioner can resolve (CLAUDE_MEM_CHROMA_UVX_PATH names its file). */
+  function fakeUvOnDisk(): string {
+    const uv = path.join(path.dirname(mockedChromaDir), 'uv-bin', process.platform === 'win32' ? 'uv.exe' : 'uv');
+    mkdirSync(path.dirname(uv), { recursive: true });
+    writeFileSync(uv, '');
+    return uv;
+  }
+
+  it('counts provisioning failures toward the breaker and stops calling the provisioner once it opens', async () => {
+    provisionBehavior = async () => {
+      throw new ChromaMcpVenvError('sync', 'chroma-mcp venv sync step failed: no matching wheel');
+    };
+    const mgr = ChromaMcpManager.getInstance();
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      (mgr as unknown as { lastConnectionFailureTimestamp: number }).lastConnectionFailureTimestamp = 0;
+      await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toBeInstanceOf(ChromaUnavailableError);
+    }
+
+    expect(provisionCalls.length).toBe(5);
+    expect(prewarmSpawnCalls.length).toBe(0);
+    expect(mgr.getCrashState().prewarm).toEqual({ consecutiveFailures: 5, state: 'paused' });
+    expect(getDependencyStatus('uvx')).toMatchObject({ kind: 'vector_search_unavailable' });
+    expect(logEntries.find(entry => entry.message === 'chroma-mcp prewarm failed')?.meta).toMatchObject({ stage: 'sync' });
+  });
+
+  it('stop() during the real provisioner kills the tracked uv child and leaves no scratch or status', async () => {
+    mockedSettings = { CLAUDE_MEM_CHROMA_UVX_PATH: fakeUvOnDisk() };
+    ChromaMcpManager.setVenvProvisionerForTesting(null);
+    prewarmSpawnBehavior = 'pending';
+    prewarmKillEmitsClose = true;
+    const mgr = ChromaMcpManager.getInstance();
+
+    const pendingCall = mgr.callTool('chroma_list_collections', { limit: 1 });
+    await waitForCondition(() => prewarmSpawnCalls.length === 1);
+
+    // EXECUTION witness: the first spawn is uv building the venv, not the prewarm.
+    const uvCall = prewarmSpawnCalls[0]!;
+    expect(path.basename(uvCall.command)).toMatch(/^uv(\.exe)?$/);
+    expect(uvCall.args.slice(0, 3)).toEqual(['venv', '--relocatable', '--python']);
+
+    const stopPromise = mgr.stop();
+    await expect(pendingCall).rejects.toThrow('connection cancelled during shutdown');
+    await stopPromise;
+
+    expect(killTreeCalls).toContain(uvCall.child.pid);
+    expect(uvCall.child.killed).toBe(true);
+    expect(transportCount).toBe(0);
+    expect(getDependencyStatus('uvx')).toBeNull();
+    expect(mgr.getCrashState()).toMatchObject({ count: 0, prewarm: { consecutiveFailures: 0 } });
+    expect(logEntries.some(entry => entry.message === 'chroma-mcp prewarm failed')).toBe(false);
+  });
+
+  it('gives uv the fresh combined certificate bundle', async () => {
+    mockedSettings = { CLAUDE_MEM_CHROMA_UVX_PATH: fakeUvOnDisk() };
+    ChromaMcpManager.setVenvProvisionerForTesting(null);
+    prewarmSpawnBehavior = 'pending';
+    writeFileSync(mockedCombinedCertPath, 'cert');
+    const mgr = ChromaMcpManager.getInstance();
+
+    const pendingCall = mgr.callTool('chroma_list_collections', { limit: 1 });
+    await waitForCondition(() => prewarmSpawnCalls.length === 1);
+    expect(prewarmSpawnCalls[0]!.env?.SSL_CERT_FILE).toBe(mockedCombinedCertPath);
+
+    const stopPromise = mgr.stop();
+    await expect(pendingCall).rejects.toThrow('connection cancelled during shutdown');
+    await stopPromise;
+  });
+
+  it('invalidates a marker-valid venv whose entry point exits non-zero, so the next attempt rebuilds', async () => {
+    const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+    provisionBehavior = async () => venv;
+    prewarmSpawnBehavior = 'failure';
+    const mgr = ChromaMcpManager.getInstance();
+
+    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('prewarm failed');
+
+    expect(existsSync(path.join(venv.root, '.claude-mem-venv.json'))).toBe(false);
+    expect(fs.readdirSync(venv.root).some(name => name.startsWith('.claude-mem-venv.json.invalid-'))).toBe(true);
+  });
+
+  it('keeps the marker when the prewarm fails to spawn (EAGAIN), counting toward the breaker only', async () => {
+    const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+    provisionBehavior = async () => venv;
+    prewarmSpawnBehavior = 'spawn-error';
+    const mgr = ChromaMcpManager.getInstance();
+
+    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('failed to start');
+
+    // EXECUTION witness: the prewarm child was spawned and the failure path ran.
+    expect(prewarmSpawnCalls.length).toBe(1);
+    expect(logEntries.some(entry => entry.message === 'chroma-mcp prewarm failed')).toBe(true);
+    expect(existsSync(path.join(venv.root, '.claude-mem-venv.json'))).toBe(true);
+    expect(mgr.getCrashState().prewarm.consecutiveFailures).toBe(1);
+  });
+
+  it('keeps the marker when the prewarm is killed by a signal (code null), counting toward the breaker only', async () => {
+    const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+    provisionBehavior = async () => venv;
+    prewarmSpawnBehavior = 'signal-kill';
+    const mgr = ChromaMcpManager.getInstance();
+
+    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('code null signal SIGKILL');
+
+    expect(prewarmSpawnCalls.length).toBe(1);
+    expect(logEntries.some(entry => entry.message === 'chroma-mcp prewarm failed')).toBe(true);
+    expect(existsSync(path.join(venv.root, '.claude-mem-venv.json'))).toBe(true);
+    expect(mgr.getCrashState().prewarm.consecutiveFailures).toBe(1);
+  });
+
+  it('keeps the marker when the prewarm only times out', async () => {
+    const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+    provisionBehavior = async () => venv;
+    process.env.CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS = '5';
+    prewarmSpawnBehavior = 'timeout';
+    const mgr = ChromaMcpManager.getInstance();
+
+    await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('prewarm timed out');
+
+    expect(existsSync(path.join(venv.root, '.claude-mem-venv.json'))).toBe(true);
+  });
+
+  it('removes the other venv dirs once connected, but never the one it runs', async () => {
+    const kept = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+    const old = realVenvOnDisk('bbbbbbbbbbbbbbbb');
+    const fresh = path.join(mockedVenvBaseDir, 'cccccccccccccccc.tmp-1-ab');
+    mkdirSync(fresh, { recursive: true });
+    provisionBehavior = async () => kept;
+    const mgr = ChromaMcpManager.getInstance();
+
+    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    await waitForCondition(() => !existsSync(old.root));
+
+    expect(existsSync(kept.root)).toBe(true);
+    // A tmp dir younger than a day may be another worker's live build.
+    expect(existsSync(fresh)).toBe(true);
+  });
+
+  it('leaves older venv dirs alone in remote mode, where no writer lock proves they are idle', async () => {
+    mockedSettings = { CLAUDE_MEM_CHROMA_MODE: 'remote' };
+    const kept = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+    const old = realVenvOnDisk('bbbbbbbbbbbbbbbb');
+    provisionBehavior = async () => kept;
+    const mgr = ChromaMcpManager.getInstance();
+
+    await mgr.callTool('chroma_list_collections', { limit: 1 });
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(existsSync(old.root)).toBe(true);
+    expect(transportInstances[0]!.opts.args.slice(0, 2)).toEqual(['--client-type', 'http']);
   });
 });
 

@@ -42,7 +42,11 @@ mock.module('../../../src/shared/SettingsDefaultsManager.js', () => ({
 
 mock.module('../../../src/shared/paths.js', () => ({
   USER_SETTINGS_PATH: '/tmp/fake-settings.json',
-  paths: { chroma: () => chromaDataDir, combinedCerts: () => '/tmp/fake-certs.pem' },
+  paths: {
+    chroma: () => chromaDataDir,
+    chromaMcpVenvs: () => path.join(chromaDataDir, '..', 'chroma-mcp'),
+    combinedCerts: () => '/tmp/fake-certs.pem',
+  },
 }));
 
 mock.module('../../../src/supervisor/env-sanitizer.js', () => ({
@@ -180,13 +184,6 @@ describe('ChromaMcpManager uvx path from settings.json (#4195)', () => {
   afterEach(() => {
     delete mockSettings.CLAUDE_MEM_CHROMA_UVX_PATH;
     fsRuntime.rmSync(uvxDir, { recursive: true, force: true });
-  });
-
-  it('launches the uvx.exe the setting names on win32', () => {
-    setPlatform('win32');
-    setPath('C:\\Windows\\System32');
-
-    expect(ChromaMcpManager.resolveUvxCommand('win32')).toBe(uvxExe);
   });
 
   it('puts the setting\'s folder first on the chroma child PATH', () => {

@@ -77,6 +77,25 @@ describe('reclaimOrphanChromaDataDirWriters', () => {
     expect(killed).toEqual([{ pid: 4100, token: 't-leaf', signalMode: 'graceful' }]);
   });
 
+  it('kills a claude-mem-owned venv sidecar (brw-9gqf2c) holding the data dir, and only the one that holds it', async () => {
+    const venv = '/home/u/.claude-mem/chroma-mcp/87848be0fe1c4bd3';
+    const { deps, killed } = sweepDeps({
+      table: [
+        {
+          pid: 4110, ppid: 1, name: 'python', startToken: 't-venv',
+          cmdline: `${venv}/bin/python ${venv}/bin/chroma-mcp --client-type persistent --data-dir ${DATA_DIR}`,
+        },
+        {
+          pid: 4111, ppid: 1, name: 'python', startToken: 't-venv-other',
+          cmdline: `${venv}/bin/python ${venv}/bin/chroma-mcp --client-type persistent --data-dir /home/v/.claude-mem/chroma`,
+        },
+      ],
+    });
+    const result = await reclaimOrphanChromaDataDirWriters(deps);
+    expect(result.killedPids).toEqual([4110]);
+    expect(killed).toEqual([{ pid: 4110, token: 't-venv', signalMode: 'graceful' }]);
+  });
+
   it('kills whitelist-named sidecars (uvx/uv/chroma-mcp) holding the data dir, with same-read tokens', async () => {
     const { deps, killed } = sweepDeps({
       table: [

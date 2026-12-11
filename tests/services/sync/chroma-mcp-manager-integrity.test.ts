@@ -49,7 +49,7 @@ resetMockedChromaPaths();
 // Hypothesis under test: prior to the fix, ChromaMcpManager could leak its
 // chroma-mcp subprocess tree on every reconnect / transport error, accumulating
 // 20+ instances per session on Linux because the MCP SDK's transport.close()
-// only signals the direct child (uvx). The fix routes every "abandon current
+// only signals the direct child. The fix routes every "abandon current
 // transport" path through disposeCurrentSubprocess(), which tree-kills via
 // killProcessTree() before nulling the handles.
 
@@ -188,6 +188,7 @@ mock.module('../../../src/shared/paths.js', () => ({
   USER_SETTINGS_PATH: '/tmp/fake-settings.json',
   paths: {
     chroma: () => mockedChromaDir,
+    chromaMcpVenvs: () => path.join(path.dirname(mockedChromaDir), 'chroma-mcp'),
     combinedCerts: () => mockedCombinedCertPath,
   },
 }));
@@ -374,7 +375,7 @@ import {
 } from '../../../src/shared/dependency-health.js';
 
 afterAll(() => {
-  ChromaMcpManager.setUvxAvailabilityProbeForTesting(null);
+  ChromaMcpManager.setVenvProvisionerForTesting(null);
   ChromaMcpManager.setChildExitWaitTimeoutsForTesting(null);
   process.kill = realProcessKill;
   if (originalPrewarmTimeout === undefined) {
@@ -437,7 +438,15 @@ function resetState(): void {
   // Point uv's build-scratch sweep at a private, empty cache dir so a failed
   // prewarm never sweeps the real machine's ~/.cache/uv during tests (#4108).
   process.env.UV_CACHE_DIR = path.join(path.dirname(mockedChromaDir), 'uv-cache');
-  ChromaMcpManager.setUvxAvailabilityProbeForTesting(() => true);
+  ChromaMcpManager.setVenvProvisionerForTesting(async () => {
+    const root = path.join(path.dirname(mockedChromaDir), 'chroma-mcp', 'fakehash0123456a');
+    return {
+      root,
+      python: path.join(root, 'bin', 'python'),
+      entry: path.join(root, 'bin', 'chroma-mcp'),
+      lockHash: 'fakehash0123456a',
+    };
+  });
   // The fake chroma-mcp children never exit on close() (nor a prewarm killed
   // with prewarmKillEmitsClose=false), so teardown always runs out the wait
   // and takes the escalation path; a short bound keeps that path without the 1s.
