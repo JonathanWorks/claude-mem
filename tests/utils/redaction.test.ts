@@ -417,11 +417,25 @@ describe('redactSensitive generic built-in patterns', () => {
   });
 
   it('stays linear on long whitespace runs (no quadratic lookbehind)', () => {
-    const padded = `password=${' '.repeat(200_000)}AWS_SECRET_ACCESS_KEY${' '.repeat(200_000)}=x`;
-    const started = performance.now();
-    redactSensitive(padded, cfg);
-    expect(performance.now() - started).toBeLessThan(1000);
-  });
+    // Load-independent: compare the cost of one call at n against 4n instead of asserting an
+    // absolute millisecond budget a busy host breaks. Linear scales ~4x, the old unbounded `\s*`
+    // lookbehind scaled ~16x (measured), so the threshold of 8 separates them with 2x headroom on
+    // each side. Warm up first, interleave the sizes so a load burst hits both, keep the minimum.
+    const timeOnce = (n: number): number => {
+      const padded = `password=${' '.repeat(n)}AWS_SECRET_ACCESS_KEY${' '.repeat(n)}=x`;
+      const started = performance.now();
+      redactSensitive(padded, cfg);
+      return performance.now() - started;
+    };
+    timeOnce(2_000);
+    let small = Number.POSITIVE_INFINITY;
+    let big = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < 5; i++) {
+      small = Math.min(small, timeOnce(2_000));
+      big = Math.min(big, timeOnce(8_000));
+    }
+    expect(big / Math.max(small, 0.05)).toBeLessThan(8);
+  }, 30_000);
 });
 
 describe('redactSensitive custom patterns', () => {

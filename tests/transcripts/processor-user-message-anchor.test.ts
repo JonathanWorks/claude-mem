@@ -112,6 +112,13 @@ describe('TranscriptEventProcessor user_message anchoring', () => {
   });
 });
 
+/** Wait for the tailer's actual read (not a guessed delay): loops because a file event or a pending poke can start another pass. */
+async function settleTail(watcher: TranscriptWatcher, path: string): Promise<void> {
+  const tailer = (watcher as any).tailers.get(path);
+  if (!tailer) throw new Error(`no tailer for ${path}`);
+  while (tailer.readTask) await tailer.readTask;
+}
+
 describe('TranscriptWatcher with a failed anchor (#3653)', () => {
   let tmpRoot: string;
 
@@ -134,7 +141,7 @@ describe('TranscriptWatcher with a failed anchor (#3653)', () => {
     failNextSessionInit = true;
     const watcher = new TranscriptWatcher({ version: 1, watches: [] }, statePath);
     await (watcher as any).addTailer(filePath, fileWatch, schema);
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await settleTail(watcher, filePath);
     watcher.stop();
 
     expect(sessionInitCalls).toHaveLength(0);
@@ -144,7 +151,7 @@ describe('TranscriptWatcher with a failed anchor (#3653)', () => {
 
     const restarted = new TranscriptWatcher({ version: 1, watches: [] }, statePath);
     await (restarted as any).addTailer(filePath, fileWatch, schema);
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await settleTail(restarted, filePath);
     restarted.stop();
 
     expect(sessionInitCalls.map(call => call.prompt)).toEqual(['Ship the fix']);
