@@ -578,7 +578,9 @@ describe('Plugin Distribution - package.json Files Field', () => {
     expect(filePaths.has('plugin/sqlite/observations/files.js')).toBe(true);
     expect(filePaths.has('.claude-plugin/marketplace.json')).toBe(true);
     expect(filePaths.has('.claude-plugin/plugin.json')).toBe(true);
-  });
+    // npm pack walks the whole package: about 1-2 s alone, 6.5 s under full fast-lane load
+    // (brw-y1u0jv), so the default 5 s budget made this fail on load, not on content.
+  }, 30_000);
 });
 
 describe('Plugin Distribution - Build Script Verification', () => {

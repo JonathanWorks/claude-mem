@@ -1,0 +1,20 @@
+{
+  "initialized_at": "2026-12-11T06:38:41.049588+00:00",
+  "project_config": {
+    "archetype": "react-spa",
+    "base_branch": "pwm",
+    "ci_runner": "github-actions",
+    "monorepo": false,
+    "swarm_driver": "claude-code",
+    "worktrees_enabled": true
+  },
+  "steps_completed": {
+    "brw_init": true,
+    "claude_md_scaffolded": true,
+    "git_hooks_installed": true,
+    "github_sync": true,
+    "project_config_set": true,
+    "worktree_config_set": true
+  },
+  "version": "1.0"
+}

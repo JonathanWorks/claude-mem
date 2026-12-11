@@ -1,0 +1,146 @@
+# .brw/registry.toml (schema v1). Entries reviewed 2026-12-10 (brw-zubjrr): product = shipped code
+# and agent integrations; infrastructure = build, test, docs and planning. No entry holds
+# irreplaceable data (claude-mem's memory lives in ~/.claude-mem, outside the repo).
+schema_version = 1
+
+[project]
+key = "claude-mem"
+maturity = "development"
+
+[project.stall_hours]
+investigate = 48
+planning = 48
+in_progress_with_session = 24
+in_progress_without_session = 72
+
+[entries.claude-mem-cursor]
+kind = "product"
+globs = ["claude-mem-cursor/**"]
+depends_on = []
+kept_data = false
+
+[entries.claude-mem-grok-bot]
+kind = "product"
+globs = ["claude-mem-grok-bot/**"]
+depends_on = []
+kept_data = false
+
+[entries.cursor-hooks]
+kind = "product"
+globs = ["cursor-hooks/**"]
+depends_on = []
+kept_data = false
+
+[entries.docker]
+kind = "infrastructure"
+globs = ["docker/**"]
+depends_on = []
+kept_data = false
+
+[entries.docs]
+kind = "infrastructure"
+globs = ["docs/**"]
+depends_on = []
+kept_data = false
+
+[entries.dsh]
+kind = "product"
+globs = ["dsh/**"]
+depends_on = []
+kept_data = false
+
+[entries.evals]
+kind = "infrastructure"
+globs = ["evals/**"]
+depends_on = []
+kept_data = false
+
+[entries.fixtures]
+kind = "infrastructure"
+globs = ["fixtures/**"]
+depends_on = []
+kept_data = false
+
+[entries.hermes]
+kind = "product"
+globs = ["hermes/**"]
+depends_on = []
+kept_data = false
+
+[entries.install]
+kind = "infrastructure"
+globs = ["install/**"]
+depends_on = []
+kept_data = false
+
+[entries.ods]
+kind = "product"
+globs = ["ods/**"]
+depends_on = []
+kept_data = false
+
+[entries.omp]
+kind = "product"
+globs = ["omp/**"]
+depends_on = []
+kept_data = false
+
+[entries.openclaw]
+kind = "product"
+globs = ["openclaw/**"]
+depends_on = []
+kept_data = false
+
+[entries.pi]
+kind = "product"
+globs = ["pi/**"]
+depends_on = []
+kept_data = false
+
+[entries.plans]
+kind = "infrastructure"
+globs = ["plans/**"]
+depends_on = []
+kept_data = false
+
+[entries.plugin]
+kind = "product"
+globs = ["plugin/**"]
+depends_on = []
+kept_data = false
+
+[entries.ragtime]
+kind = "product"
+globs = ["ragtime/**"]
+depends_on = []
+kept_data = false
+
+[entries.scripts]
+kind = "infrastructure"
+globs = ["scripts/**"]
+depends_on = []
+kept_data = false
+
+[entries.services]
+kind = "product"
+globs = ["services/**"]
+depends_on = []
+kept_data = false
+
+[entries.src]
+kind = "product"
+globs = ["src/**"]
+depends_on = []
+kept_data = false
+
+[entries.tests]
+kind = "infrastructure"
+globs = ["tests/**"]
+depends_on = []
+kept_data = false
+
+[entries.workers]
+kind = "product"
+globs = ["workers/**"]
+depends_on = []
+kept_data = false

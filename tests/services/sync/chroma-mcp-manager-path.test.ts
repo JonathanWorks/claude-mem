@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, afterAll, mock } from 'bun:test';
 import * as realOs from 'node:os';
 import path from 'node:path';
+import fs from 'node:fs';
 import * as realClientSdk from '@modelcontextprotocol/sdk/client/index.js';
 import * as realStdioSdk from '@modelcontextprotocol/sdk/client/stdio.js';
 import * as realLogger from '../../../src/utils/logger.js';
@@ -18,6 +19,8 @@ const realEnvSanitizerSnapshot = { ...realEnvSanitizer };
 const realSupervisorSnapshot = { ...realSupervisor };
 const realProcessPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
 const existingDirs = new Set<string>();
+// Unique per run: a fixed shared path collides across concurrent test runs (brw-y1u0jv).
+const chromaDataDir = fs.mkdtempSync(path.join(realOs.tmpdir(), 'claude-mem-chroma-path-'));
 
 mock.module('@modelcontextprotocol/sdk/client/index.js', () => ({
   Client: class {},
@@ -39,7 +42,7 @@ mock.module('../../../src/shared/SettingsDefaultsManager.js', () => ({
 
 mock.module('../../../src/shared/paths.js', () => ({
   USER_SETTINGS_PATH: '/tmp/fake-settings.json',
-  paths: { chroma: () => '/tmp/fake-chroma', combinedCerts: () => '/tmp/fake-certs.pem' },
+  paths: { chroma: () => chromaDataDir, combinedCerts: () => '/tmp/fake-certs.pem' },
 }));
 
 mock.module('../../../src/supervisor/env-sanitizer.js', () => ({
@@ -100,6 +103,7 @@ afterAll(() => {
   mock.module('../../../src/supervisor/env-sanitizer.js', () => realEnvSanitizerSnapshot);
   mock.module('../../../src/supervisor/index.ts', () => realSupervisorSnapshot);
   existingDirs.clear();
+  fs.rmSync(chromaDataDir, { recursive: true, force: true });
 });
 
 describe('ChromaMcpManager child PATH Homebrew coverage (#3271)', () => {

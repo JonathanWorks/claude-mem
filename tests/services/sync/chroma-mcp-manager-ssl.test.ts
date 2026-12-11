@@ -1,6 +1,9 @@
-import { describe, it, expect, beforeEach, afterAll, mock } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, afterAll, mock } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // Capture real exports before mock.module mutates the live namespace, then
 // re-register the snapshots in afterAll so these mocks do not leak into later
@@ -18,6 +21,10 @@ const realSdkClientIndexSnapshot = { ...realSdkClientIndex };
 const realChildProcess = require('node:child_process');
 
 let currentSettings: Record<string, string> = {};
+
+// Per-test Chroma data dir (mkdtemp). A fixed path made concurrent test runs on
+// one host collide on the Chroma writer lock (brw-y1u0jv).
+let chromaDataDir = '';
 
 let capturedTransportOpts: { command: string; args: string[] } | null = null;
 
@@ -73,7 +80,7 @@ mock.module('../../../src/shared/SettingsDefaultsManager.js', () => ({
 mock.module('../../../src/shared/paths.js', () => ({
   USER_SETTINGS_PATH: '/tmp/fake-settings.json',
   paths: {
-    chroma: () => '/tmp/fake-chroma',
+    chroma: () => chromaDataDir,
     combinedCerts: () => '/tmp/fake-combined-certs.pem',
   },
 }));
@@ -151,10 +158,16 @@ let mgr: ChromaMcpManager;
 describe('ChromaMcpManager SSL flag regression (#1286)', () => {
   beforeEach(async () => {
     await ChromaMcpManager.reset();
+    chromaDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-mem-chroma-ssl-'));
     capturedTransportOpts = null;
     currentSettings = {};
     ChromaMcpManager.setUvxAvailabilityProbeForTesting(() => true);
     mgr = ChromaMcpManager.getInstance();
+  });
+
+  afterEach(async () => {
+    await ChromaMcpManager.reset();
+    fs.rmSync(chromaDataDir, { recursive: true, force: true });
   });
 
   it('emits --ssl false when CLAUDE_MEM_CHROMA_SSL=false', async () => {
@@ -214,5 +227,19 @@ describe('ChromaMcpManager SSL flag regression (#1286)', () => {
       expect(capIdx).toBeLessThan(args.indexOf('--from'));
       expect(args[args.indexOf('--client-type') + 1]).toBe(clientType);
     }
+  });
+
+  it('uses a unique per-test data dir, never a shared fixed path (brw-y1u0jv)', async () => {
+    currentSettings = { CLAUDE_MEM_CHROMA_MODE: 'local' };
+
+    await mgr.callTool('chroma_list_collections', {});
+
+    const args = capturedTransportOpts!.args;
+    const dataDir = args[args.indexOf('--data-dir') + 1];
+    expect(dataDir).toBe(chromaDataDir.replace(/\\/g, '/'));
+    expect(path.basename(dataDir)).toStartWith('claude-mem-chroma-ssl-');
+    // Execution witness: the writer lock was taken inside this test's own dir.
+    const lockFiles = fs.readdirSync(chromaDataDir).filter(name => name.includes('lock'));
+    expect(lockFiles.length).toBeGreaterThan(0);
   });
 });

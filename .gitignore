@@ -66,3 +66,14 @@ tests/**/.generated/
 
 # wt worktrees live beside the repo, never in it
 .worktrees/
+
+# brAInwrap project state (brw-zubjrr). Card data, memory and the issue log stay
+# local to each checkout; shared project configuration is tracked. The directory
+# itself stays un-ignored so new config files can be added (see brainwrap BRW-ZHKNGB).
+.brw/*
+!.brw/config.yaml
+!.brw/brainwrap.json
+!.brw/registry.toml
+!.brw/agents/
+.brw/agents/*
+!.brw/agents/*.toml
