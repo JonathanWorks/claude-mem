@@ -25,6 +25,14 @@ const EMBED_CHUNK_SIZE = 4;
  */
 const MAX_TEXT_CHARS = 32 * 1024;
 
+/** The slice of @huggingface/transformers that LocalEmbedder uses. */
+export interface TransformersModule {
+  AutoModel: { from_pretrained(repo: string, options?: object): Promise<any> };
+  AutoTokenizer: { from_pretrained(repo: string): Promise<any> };
+}
+
+const importTransformers = (): Promise<TransformersModule> => import('@huggingface/transformers');
+
 /** How long a failed model load fails every call before the next attempt. */
 export const LOAD_RETRY_MS = 5 * 60_000;
 
@@ -49,11 +57,13 @@ export class LocalEmbedder implements Embedder {
 
   /**
    * `threads` caps onnxruntime's intra-op threads; unset, it takes every CPU
-   * thread. Fixed when the model loads.
+   * thread. Fixed when the model loads. `loadTransformers` lets a test supply
+   * the library without importing its native onnxruntime addon.
    */
   constructor(
     private readonly model: EmbeddingModel = DEFAULT_EMBEDDING_MODEL,
     readonly threads?: number,
+    private readonly loadTransformers: () => Promise<TransformersModule> = importTransformers,
   ) {
     // The token limit is part of the identity: the same model truncated
     // elsewhere produces different vectors for long texts.
@@ -71,7 +81,7 @@ export class LocalEmbedder implements Embedder {
     if (this.failed && Date.now() - this.failed.at < LOAD_RETRY_MS) throw this.failed.error;
     if (!this.loading) {
       this.loading = (async () => {
-        const { AutoModel, AutoTokenizer } = await import('@huggingface/transformers');
+        const { AutoModel, AutoTokenizer } = await this.loadTransformers();
         this.extractor = {
           tokenizer: await AutoTokenizer.from_pretrained(this.model.repo),
           model: await AutoModel.from_pretrained(this.model.repo, {
@@ -89,6 +99,20 @@ export class LocalEmbedder implements Embedder {
       });
     }
     return this.loading;
+  }
+
+  /**
+   * Release the onnxruntime session. Waits for an in-flight load first, so a
+   * session created after the call cannot outlive it; a never-loaded embedder
+   * has nothing to release.
+   */
+  async dispose(): Promise<void> {
+    await this.loading?.catch(() => undefined);
+    const extractor = this.extractor;
+    this.extractor = null;
+    this.loading = null;
+    this.failed = null;
+    await extractor?.model?.dispose?.();
   }
 
   /** Whether the model has loaded, so an embed runs without waiting for a download. */

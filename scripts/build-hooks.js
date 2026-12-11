@@ -7,6 +7,7 @@ import path from 'path';
 import vm from 'node:vm';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'url';
+import { buildBugReportCli } from './build-bug-report.mjs';
 import { allowScriptsMap } from './postinstall-allowlist.js';
 import { OPENCODE_PLUGIN_BUILD_OPTIONS } from './opencode-plugin-build-options.js';
 import { preparePiExtensionBuild, preflightDshAttribution, DSH_PLUGIN_BUILD_OPTIONS } from './harness-plugin-build-options.js';
@@ -1046,27 +1047,7 @@ async function buildHooks() {
 
     console.log(`\n🔧 Building bug-report CLI...`);
     const bugReportOutDir = 'dist/bug-report';
-    if (!fs.existsSync(bugReportOutDir)) {
-      fs.mkdirSync(bugReportOutDir, { recursive: true });
-    }
-    await build({
-      entryPoints: ['scripts/bug-report/cli.ts'],
-      bundle: true,
-      platform: 'node',
-      target: 'node20',
-      format: 'esm',
-      outfile: `${bugReportOutDir}/index.js`,
-      minify: true,
-      logLevel: 'error',
-      external: [
-        'fs', 'fs/promises', 'path', 'os', 'child_process', 'url',
-        'crypto', 'http', 'https', 'net', 'stream', 'util', 'events',
-        'buffer', 'querystring', 'readline', 'tty', 'assert',
-        'bun:sqlite',
-      ],
-    });
-
-    fs.chmodSync(`${bugReportOutDir}/index.js`, 0o755);
+    await buildBugReportCli({ outDir: bugReportOutDir });
     const bugReportStats = fs.statSync(`${bugReportOutDir}/index.js`);
     console.log(`✓ bug-report built (${(bugReportStats.size / 1024).toFixed(2)} KB)`);
 

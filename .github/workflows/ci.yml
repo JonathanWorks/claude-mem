@@ -29,6 +29,11 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
+      # The My Work viewer is its own npm project with its own lockfile; the
+      # fast lane runs its tests, which import immer, lucide-react and cn.
+      - name: Install My Work viewer dependencies
+        run: npm ci --prefix src/ui/my-work --no-audit --no-fund
+
       - name: Install Fish for hook regression tests
         run: |
           sudo apt-get update && sudo apt-get install -y fish
