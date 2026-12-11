@@ -2,7 +2,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
-import { execFile, execSync, spawn, type ChildProcess } from 'child_process';
+import { execFile, execFileSync, execSync, spawn, type ChildProcess } from 'child_process';
 import { promisify } from 'util';
 import path from 'path';
 import os from 'os';
@@ -11,7 +11,7 @@ import { randomUUID } from 'crypto';
 import { logger } from '../../utils/logger.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH, paths } from '../../shared/paths.js';
-import { getUvxBinDirs } from '../../shared/uvx-bin-dirs.js';
+import { getUvxBinDirs, resolveUvCommand } from '../../shared/uvx-bin-dirs.js';
 import { killProcessTree, collectDescendantIdentities } from '../../shared/kill-process-tree.js';
 import { reclaimOrphanChromaDataDirWriters } from '../../shared/port-reclaim.js';
 import { stripForeignPythonEnv } from '../../shared/uvx-env.js';
@@ -28,6 +28,15 @@ import {
   type ChromaIntegrityStatus,
 } from './chroma-run-gate.js';
 import type { ChromaGrowthAlarm, GrowthAlarmStatus } from './chroma-growth-alarm.js';
+import { CHROMA_MCP_REQUIREMENTS_LOCK, lockPinnedVersion } from './chroma-mcp-lock.js';
+import {
+  ChromaMcpVenvCancelledError,
+  ChromaMcpVenvError,
+  ensureChromaMcpVenv,
+  gcChromaMcpVenvs,
+  invalidateChromaMcpVenv,
+  type ChromaMcpVenv,
+} from './chroma-mcp-venv.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -40,12 +49,13 @@ const CHROMA_PREWARM_TIMEOUT_BOUNDS = { min: 1, max: 600_000 } as const;
 const DEFAULT_CHROMA_MUTATION_TIMEOUT_MS = 600_000;
 const CHROMA_MUTATION_TIMEOUT_BOUNDS = { min: 60_000, max: 3_600_000 } as const;
 const CHROMA_PREWARM_REAP_TIMEOUT_MS = 1_000;
-// Circuit breaker for a doomed prewarm (#4108). A broken host (missing uv, an
-// unresolvable dep, an NTFS hardlink ceiling) fails the same way every time, so
-// retrying forever just burns CPU and, on NTFS, leaks a half-built env per
-// attempt until the disk fills. After this many CONSECUTIVE failures we open the
-// breaker and stop spawning uvx; the only limiter before was a flat backoff gate
-// that never grew. A single success resets the count and closes the breaker.
+// Circuit breaker for a doomed prewarm (#4108). A broken host (an unresolvable
+// dep, a full disk, an unusable interpreter) fails the same way every time, so
+// retrying forever just burns CPU and leaks a half-built env per attempt. The
+// breaker covers both venv provisioning and the `chroma-mcp --help` prewarm.
+// After this many CONSECUTIVE failures we open the breaker and stop
+// provisioning; the only limiter before was a flat backoff gate that never
+// grew. A single success resets the count and closes the breaker.
 const CHROMA_PREWARM_MAX_CONSECUTIVE_FAILURES = 5;
 // While the breaker is open, allow one half-open probe after a cooldown so a
 // host that becomes healthy (disk freed, uv installed, dep resolvable) recovers
@@ -88,7 +98,7 @@ const CHROMA_STORE_RECORD_FILENAME = '.claude-mem-chroma-store.json';
 // longer safely follow a newer one's store layout. Deliberately not tied to
 // the package version so routine releases do not trigger spurious refusals.
 //
-// Bump it whenever the chromadb pin in CHROMA_MCP_DEP_OVERRIDES crosses a
+// Bump it whenever the chromadb pin in chroma-mcp/requirements.in crosses a
 // store-format boundary. chromadb migrations are forward-only, and an older
 // engine can crash on a newer store: chromadb 1.0.16 panics opening a store
 // that 1.5.9 wrote ("range start index 10 out of range", #3384). After the
@@ -103,38 +113,12 @@ const CHROMA_OUTPUT_TAIL_MAX_CHARS = 2048;
 const DEFAULT_MAX_PENDING_MUTATIONS = 5_000;
 const CHROMA_MUTATION_TOOL_PATTERN = /^chroma_(?:add|create|delete|modify|update|upsert)_/;
 
-const CHROMA_MCP_PINNED_VERSION = '0.2.6';
+// The versions chroma-mcp runs are whatever chroma-mcp/requirements.lock pins; nothing here
+// restates them. Why the four overrides below exist is recorded next to them in requirements.in.
+const CHROMA_MCP_PINNED_VERSION = lockPinnedVersion(CHROMA_MCP_REQUIREMENTS_LOCK, 'chroma-mcp') ?? 'unknown';
 
-// Override transitive dep resolutions for chroma-mcp 0.2.6 (issue #2371).
-//
-// Why onnxruntime>=1.20: the shipped all-MiniLM-L6-v2 model has pytorch-2.0
-// IR. Older onnxruntime versions can't parse it and fail every embedding
-// add with `[ONNXRuntimeError] : 7 : INVALID_PROTOBUF`. uv may otherwise
-// resolve to a too-old onnxruntime on macOS arm64 / Python 3.13 depending
-// on cache state, so we force a floor.
-//
-// Why protobuf<7: protobuf 7.x's stricter generated-file check rejects
-// opentelemetry's _pb2 stubs (generated with protoc <3.19), throwing
-// `TypeError: Descriptors cannot be created directly` at chromadb import.
-// Capping below 7 lands on protobuf 6.x which opentelemetry tolerates.
-//
-// Why chromadb==1.5.9: chroma-mcp 0.2.6 only declares chromadb>=1.0.16, so
-// the storage engine floated under persisted stores and an unannounced
-// upgrade segfaulted existing ones (#3362). The pin must be the version
-// installs already run, never lower: chromadb migrations are forward-only,
-// and 1.0.16 panics opening a store 1.5.9 wrote. 1.5.9 is the newest release
-// and what an unpinned env resolves today; it opens stores written by 1.0.16
-// and by 1.5.9. Raise it only after the same check on both.
-//
-// Why pydantic<2.14: chroma-mcp 0.2.6 pins mcp[cli]==1.6.0, whose
-// fastmcp func_metadata.py imports the private
-// pydantic._internal._typing_extra.eval_type_backport. pydantic 2.14.0
-// removed it, so every fresh env failed prewarm with an ImportError and
-// vector search stayed off (#4593). Lift the cap once a chroma-mcp release
-// ships an mcp newer than 1.6.0.
-//
-// These pins are runtime-only (uvx --with) so we don't have to fork
-// chroma-mcp upstream — they apply only to claude-mem's spawned subprocess.
+// The transitive-dependency overrides requirements.in applies to chroma-mcp, reported by the doctor
+// and written to the store record for provenance. A test keeps this list equal to requirements.in.
 const CHROMA_MCP_DEP_OVERRIDES: ReadonlyArray<string> = [
   'onnxruntime>=1.20',
   'protobuf<7',
@@ -142,16 +126,19 @@ const CHROMA_MCP_DEP_OVERRIDES: ReadonlyArray<string> = [
   'pydantic<2.14',
 ];
 
-// The chromadb version the launcher pins, read from the override list itself
-// so the store record can never disagree with what uvx actually runs.
-const CHROMADB_PINNED_VERSION: string | null =
-  CHROMA_MCP_DEP_OVERRIDES.find(spec => spec.startsWith('chromadb=='))?.slice('chromadb=='.length) ?? null;
+// The chromadb version the venv runs, read from the lock itself so the store record can never
+// disagree with what is installed.
+const CHROMADB_PINNED_VERSION: string | null = lockPinnedVersion(CHROMA_MCP_REQUIREMENTS_LOCK, 'chromadb');
+
+// Budget for each uv child while building the venv (create, sync, smoke test). A cold cache means
+// ~400 MB of downloads and copies, which can outrun the 120 s prewarm budget.
+const CHROMA_VENV_STEP_TIMEOUT_MS = 600_000;
 
 /** Chroma child health for /api/admin/doctor and `npx claude-mem doctor`. */
 export interface ChromaCrashState {
-  /** Unexpected exits of the chroma-mcp child (uvx) in this worker's lifetime. */
+  /** Unexpected exits of the chroma-mcp child in this worker's lifetime. */
   count: number;
-  /** The last one. uvx is the direct child, so a crash inside chroma-mcp usually shows as its exit code. */
+  /** The last one. The child is the venv's python process itself, so a crash shows as its exit code or signal. */
   lastExit: {
     timestamp: string;
     code: number | null;
@@ -159,7 +146,7 @@ export interface ChromaCrashState {
   } | null;
   chromaMcpVersion: string;
   dependencyOverrides: string[];
-  /** The uvx prewarm circuit breaker (#4108): paused after 5 consecutive failures, stopped after 20. */
+  /** The venv provisioning and prewarm circuit breaker (#4108): paused after 5 consecutive failures, stopped after 20. */
   prewarm: {
     consecutiveFailures: number;
     state: 'ok' | 'paused' | 'stopped';
@@ -168,13 +155,22 @@ export interface ChromaCrashState {
   collectionDrop?: ChromaCollectionDrop | null;
 }
 
-// Issue #2696 (revised): chroma-mcp is now spawned by invoking uvx DIRECTLY on
-// every platform — see ChromaMcpManager.resolveUvxCommand(). The previous
-// `cmd.exe` shell-wrapper path, and the cmd.exe metacharacter-quoting helper that
-// went with it, were removed: even with the dep-override specs wrapped in double
-// quotes, Node's child_process arg-quoting for cmd.exe re-mangled the `>`/`<` in
-// `onnxruntime>=1.20` / `protobuf<7`, so cmd.exe parsed them as redirection and
-// died with "The directory name is invalid" in ~10ms — killing semantic search.
+// chroma-mcp is spawned directly from claude-mem's own venv (chroma-mcp-venv.ts), with no shell
+// wrapper on any platform. Issue #2696: routing through `cmd.exe` made it parse the `>`/`<` of
+// version specs as redirection and die in ~10ms; a shell-less spawn passes arguments literally.
+
+/**
+ * The venv's entry point failed its prewarm. `venvIsBroken` is true only for a real non-zero exit
+ * code from a process that ran: that is evidence the venv itself is damaged. A spawn error
+ * (EMFILE, EAGAIN, ENOMEM) or a signal death (OOM kill, jetsam) says nothing about the venv, and
+ * invalidating it would force a ~400 MB network rebuild over a transient fault.
+ */
+class ChromaMcpPrewarmExitError extends Error {
+  constructor(message: string, readonly venvIsBroken: boolean = false) {
+    super(message);
+    this.name = 'ChromaMcpPrewarmExitError';
+  }
+}
 
 class ChromaMcpConnectionCancelledError extends Error {
   constructor(message = 'chroma-mcp connection cancelled during shutdown') {
@@ -206,6 +202,19 @@ function trackChild(child: ChildProcess): TrackedChild | null {
   const pid = child.pid;
   if (!pid) return null;
   return { pid, startToken: captureProcessStartToken(pid) };
+}
+
+/** A running `chroma-mcp --help` prewarm: the child, its identity and its output. */
+interface PrewarmHelpRun {
+  child: ChildProcess;
+  /** Identity captured at spawn, while the child was provably ours. */
+  tracked: TrackedChild | null;
+  stdoutTail: () => string;
+  stderrTail: () => string;
+  /** Settles when the child exits 0, or rejects on a non-zero exit, an error or the timeout. */
+  done: Promise<void>;
+  /** Clears the timeout timer. */
+  dispose: () => void;
 }
 
 /** Runtimes a Chroma writer (the worker) can run under. */
@@ -311,7 +320,7 @@ export class ChromaMcpManager {
   private growthAlarm: ChromaGrowthAlarm | null = null;
   private chromaCrashCount = 0;
   private chromaLastExit: ChromaCrashState['lastExit'] = null;
-  private static uvxAvailabilityProbe: ((command: string, env: Record<string, string>, platform: NodeJS.Platform) => boolean) | null = null;
+  private static venvProvisioner: ((env: Record<string, string>) => Promise<ChromaMcpVenv>) | null = null;
   private static exitObserveTimeoutMs = CHROMA_EXIT_OBSERVE_TIMEOUT_MS;
   private static prewarmReapTimeoutMs = CHROMA_PREWARM_REAP_TIMEOUT_MS;
 
@@ -394,9 +403,9 @@ export class ChromaMcpManager {
 
     // Singleton invariant (#2313): kill any pre-existing chroma-mcp subprocess
     // tree before spawning a new one. The MCP SDK's transport.close() only
-    // signals the direct child (uvx); on Linux the grandchildren (uv, python,
-    // chroma-mcp) get re-parented to init and survive, accumulating 20+
-    // instances per session if reconnects fire repeatedly. Reuse the same
+    // signals the direct child; any grandchildren it forked get re-parented to
+    // init and survive, accumulating 20+ instances per session if reconnects
+    // fire repeatedly. Reuse the same
     // tree-kill primitive used by stop() so reconnect can never leave
     // orphans behind.
     await this.disposeCurrentSubprocess();
@@ -413,33 +422,24 @@ export class ChromaMcpManager {
     }
 
     const commandArgs = this.buildCommandArgs(localChromaDataDir);
-    const uvxPreflightEnv = ChromaMcpManager.getUvxPreflightEnv();
+    const preflightEnv = ChromaMcpManager.getUvxPreflightEnv();
     getSupervisor().assertCanSpawn('chroma mcp');
 
-    // Spawn uvx DIRECTLY (no `cmd.exe` shell wrapper). On Windows, routing through
-    // cmd.exe makes it parse the `>`/`<` in the dep-override specs as shell
-    // redirection before uvx sees them; a shell-less spawn passes them literally.
-    // resolveUvxCommand returns the absolute uvx.exe path on Windows (Node won't
-    // PATHEXT-resolve a bare `uvx`) and bare `uvx` elsewhere (#2696).
-    const uvxSpawnCommand = ChromaMcpManager.resolveUvxCommand();
-    const uvxSpawnArgs = commandArgs;
-
-    if (!ChromaMcpManager.isUvxAvailable(uvxSpawnCommand, uvxPreflightEnv, process.platform)) {
-      const message = `uvx executable not found for chroma-mcp (${uvxSpawnCommand})`;
-      recordUvxVectorSearchUnavailable(message);
-      throw new ChromaUnavailableError(message);
-    }
-
-    const spawnEnvironment = this.getSpawnEnv(uvxPreflightEnv);
-
-    await this.prewarmChromaMcp(uvxSpawnCommand, uvxSpawnArgs, spawnEnvironment, connectionGeneration);
+    // Provision the venv, then prewarm its entry point. Spawned DIRECTLY (no `cmd.exe` shell
+    // wrapper) on every platform (#2696): the entry is an absolute path to the venv's own
+    // chroma-mcp, so nothing depends on PATH or PATHEXT resolution.
+    const { venv, env: spawnEnvironment } = await this.prewarmChromaMcp(
+      preflightEnv,
+      ChromaMcpManager.getPythonVersion(),
+      connectionGeneration,
+    );
     this.assertConnectionNotCancelled(connectionGeneration);
 
     clearDependencyStatus('uvx');
 
     logger.info('CHROMA_MCP', 'Connecting to chroma-mcp via MCP stdio', {
-      command: uvxSpawnCommand,
-      args: uvxSpawnArgs.join(' ')
+      command: venv.entry,
+      args: commandArgs.join(' ')
     });
 
     let writerLock: ChromaWriterLockHandle | null = null;
@@ -479,8 +479,8 @@ export class ChromaMcpManager {
       }
 
       this.transport = new StdioClientTransport({
-        command: uvxSpawnCommand,
-        args: uvxSpawnArgs,
+        command: venv.entry,
+        args: commandArgs,
         env: spawnEnvironment,
         cwd: os.homedir(),
         stderr: 'pipe'
@@ -542,7 +542,7 @@ export class ChromaMcpManager {
       // can't survive on Linux (#2313).
       await this.disposeCurrentSubprocess();
       // A failed MCP handshake means Chroma is unavailable, the same as a
-      // missing uvx, a failed prewarm, or a lost writer lock. The SDK sends
+      // missing uv, a failed prewarm, or a lost writer lock. The SDK sends
       // `notifications/initialized` right after `initialize`; when the
       // subprocess dies mid-handshake that send throws a bare
       // `Error: Not connected`. Classify every connect failure as
@@ -563,6 +563,13 @@ export class ChromaMcpManager {
     clearDependencyStatus('chroma');
 
     logger.info('CHROMA_MCP', 'Connected to chroma-mcp successfully');
+
+    // The writer lock proves no live worker still runs a chroma-mcp from an older venv directory,
+    // and the sidecar from this one is up, so everything else under chroma-mcp/ is dead weight.
+    // Remote mode holds no writer lock and so never collects: an older worker may still be running.
+    if (writerLock) {
+      ChromaMcpManager.startVenvGc(venv);
+    }
 
     const currentTransport = this.transport;
     // Captured HERE, while the child is alive and attached — not in the
@@ -588,9 +595,9 @@ export class ChromaMcpManager {
         return;
       }
       // The transport clears its own handle before onclose fires, so read the
-      // exit from the child captured at connect. That child is uvx, not
-      // python: a crash in chroma-mcp (e.g. SIGSEGV) usually surfaces as uvx's
-      // exit code rather than a signal on uvx itself, so both are recorded.
+      // exit from the child captured at connect. The child is the venv's
+      // python process, so a crash in chroma-mcp (e.g. SIGSEGV) surfaces as
+      // its signal or exit code; both are recorded.
       this.chromaCrashCount += 1;
       this.chromaLastExit = {
         timestamp: new Date().toISOString(),
@@ -612,11 +619,10 @@ export class ChromaMcpManager {
       this.transport = null;
       this.lastConnectionFailureTimestamp = Date.now();
 
-      // Direct child (uvx) emitted close, but on Linux the grandchildren
-      // (uv/python/chroma-mcp) often outlive their parent because MCP SDK
-      // does not use process groups. Sweep the descendant tree using the
-      // captured PID — best-effort; pgrep returns nothing if everything
-      // already exited (#2313).
+      // The direct child emitted close, but any grandchildren it forked can
+      // outlive their parent because MCP SDK does not use process groups.
+      // Sweep the descendant tree using the captured PID — best-effort;
+      // pgrep returns nothing if everything already exited (#2313).
       this.scheduleUnexpectedCloseCleanup(currentTracked, writerLock);
     };
   }
@@ -694,8 +700,6 @@ export class ChromaMcpManager {
 
   private buildCommandArgs(localChromaDataDir: string | null = this.getLocalPersistentChromaDataDir()): string[] {
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const pythonVersion = process.env.CLAUDE_MEM_PYTHON_VERSION || settings.CLAUDE_MEM_PYTHON_VERSION || '3.13';
-    const launcherPrefix = ChromaMcpManager.buildLauncherPrefix(pythonVersion);
 
     if (!localChromaDataDir) {
       const chromaHost = settings.CLAUDE_MEM_CHROMA_HOST || '127.0.0.1';
@@ -706,7 +710,6 @@ export class ChromaMcpManager {
       const chromaApiKey = settings.CLAUDE_MEM_CHROMA_API_KEY || '';
 
       const args = [
-        ...launcherPrefix,
         '--client-type', 'http',
         '--host', chromaHost,
         '--port', chromaPort
@@ -730,7 +733,6 @@ export class ChromaMcpManager {
     }
 
     return [
-      ...launcherPrefix,
       '--client-type', 'persistent',
       '--data-dir', localChromaDataDir.replace(/\\/g, '/')
     ];
@@ -1044,22 +1046,19 @@ export class ChromaMcpManager {
     }
   }
 
-  private static buildLauncherPrefix(pythonVersion: string): string[] {
-    const depOverrideFlags = CHROMA_MCP_DEP_OVERRIDES.flatMap(spec => ['--with', spec]);
-    return [
-      '--python', pythonVersion,
-      ...depOverrideFlags,
-      '--from', `chroma-mcp==${CHROMA_MCP_PINNED_VERSION}`,
-      'chroma-mcp',
-    ];
+  /** The interpreter the venv is built for; part of the venv's identity, so changing it rebuilds. */
+  private static getPythonVersion(): string {
+    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    return process.env.CLAUDE_MEM_PYTHON_VERSION || settings.CLAUDE_MEM_PYTHON_VERSION || '3.13';
   }
 
-  private static buildPrewarmCommandArgs(commandArgs: string[]): string[] {
-    const executableIndex = commandArgs.indexOf('chroma-mcp');
-    const launcherPrefix = executableIndex >= 0
-      ? commandArgs.slice(0, executableIndex + 1)
-      : commandArgs;
-    return [...launcherPrefix, '--help'];
+  /** Remove every venv but `venv` in the background; a failure only leaves disk to a later pass. */
+  private static startVenvGc(venv: ChromaMcpVenv): void {
+    gcChromaMcpVenvs(paths.chromaMcpVenvs(), venv.lockHash).catch(error => {
+      logger.debug('CHROMA_MCP', 'chroma-mcp venv GC stopped (best-effort)', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private static parseBoundedTimeoutMs(rawValue: string | undefined): number | null {
@@ -1251,12 +1250,19 @@ export class ChromaMcpManager {
     await ChromaMcpManager.uvBuildsScratchSweep;
   }
 
+  /**
+   * Provision the venv, then prewarm its entry point with `chroma-mcp --help`, both behind the
+   * circuit breaker. Returns the venv and the env the sidecar must run with.
+   *
+   * A missing uv with no valid venv is the one failure that does not count toward the breaker:
+   * nothing was spawned, so there is nothing wasteful to rate-limit, and installing uv should
+   * recover on the next reconnect rather than after the breaker's cooldown.
+   */
   private async prewarmChromaMcp(
-    command: string,
-    commandArgs: string[],
-    env: Record<string, string>,
+    preflightEnv: Record<string, string>,
+    pythonVersion: string,
     connectionGeneration: number,
-  ): Promise<void> {
+  ): Promise<{ venv: ChromaMcpVenv; env: Record<string, string> }> {
     this.assertConnectionNotCancelled(connectionGeneration);
 
     if (this.consecutivePrewarmFailures >= CHROMA_PREWARM_GIVE_UP_FAILURES) {
@@ -1296,19 +1302,149 @@ export class ChromaMcpManager {
       });
     }
 
-    const args = ChromaMcpManager.buildPrewarmCommandArgs(commandArgs);
     const timeoutMs = ChromaMcpManager.getChromaPrewarmTimeoutMs();
     this.prewarmAttempts += 1;
 
-    logger.info('CHROMA_MCP', 'Prewarming chroma-mcp uvx environment', {
-      command,
-      args: args.join(' '),
+    logger.info('CHROMA_MCP', 'Prewarming chroma-mcp venv', {
+      pythonVersion,
       timeoutMs,
       attempt: this.prewarmAttempts,
       consecutiveFailures: this.consecutivePrewarmFailures,
     });
 
-    const child = spawn(command, args, {
+    let venv: ChromaMcpVenv | null = null;
+    let help: PrewarmHelpRun | null = null;
+    // The last child THIS attempt spawned. After stop() a newer attempt may own the slot, so the
+    // cleanup below clears it only while it still holds our child.
+    let ownChild: ChildProcess | null = null;
+    try {
+      venv = await this.provisionVenv(preflightEnv, pythonVersion, connectionGeneration, child => {
+        ownChild = child;
+      });
+      this.assertConnectionNotCancelled(connectionGeneration);
+      const env = this.getSpawnEnv(preflightEnv, venv);
+      help = this.spawnPrewarmHelp(venv.entry, env, timeoutMs, connectionGeneration);
+      ownChild = help.child;
+      await help.done;
+      this.assertConnectionNotCancelled(connectionGeneration);
+      this.consecutivePrewarmFailures = 0;
+      logger.debug('CHROMA_MCP', 'chroma-mcp prewarm completed');
+      if (!this.sweptUvBuildsScratchAfterSuccess) {
+        // A host that recovered still carries every uv scratch dir its failed
+        // attempts leaked, and a sweep that ran only on failure would never
+        // reclaim them.
+        this.sweptUvBuildsScratchAfterSuccess = true;
+        ChromaMcpManager.startUvBuildsScratchSweep(preflightEnv);
+      }
+      return { venv, env };
+    } catch (error) {
+      if (
+        error instanceof ChromaMcpConnectionCancelledError ||
+        error instanceof ChromaMcpVenvCancelledError
+      ) {
+        logger.debug('CHROMA_MCP', 'chroma-mcp prewarm cancelled during shutdown');
+        // A cancelled uv build is killed but not cleaned up by uv, so its scratch
+        // dir leaks too. Sweep here as well so repeated shutdowns/reconnects
+        // cannot accumulate abandoned builds (#4108).
+        ChromaMcpManager.startUvBuildsScratchSweep(preflightEnv);
+        throw new ChromaMcpConnectionCancelledError();
+      }
+      this.assertConnectionNotCancelled(connectionGeneration);
+
+      if (error instanceof ChromaMcpVenvError && error.stage === 'uv-missing') {
+        recordUvxVectorSearchUnavailable(error.message);
+        throw new ChromaUnavailableError(error.message, error);
+      }
+
+      this.consecutivePrewarmFailures += 1;
+      if (this.consecutivePrewarmFailures >= CHROMA_PREWARM_MAX_CONSECUTIVE_FAILURES) {
+        // Mark when the breaker opened (or re-opened after a failed probe) so
+        // the half-open cooldown is measured from the latest failure.
+        this.prewarmBreakerOpenedAt = Date.now();
+      }
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      const stdout = help?.stdoutTail() ?? '';
+      const stderr = help?.stderrTail() ?? '';
+      logger.warn('CHROMA_MCP', 'chroma-mcp prewarm failed', {
+        stage: error instanceof ChromaMcpVenvError ? error.stage : 'prewarm',
+        ...(venv ? { entry: venv.entry } : {}),
+        timeoutMs,
+        attempt: this.prewarmAttempts,
+        consecutiveFailures: this.consecutivePrewarmFailures,
+        ...(help?.child.pid ? { pid: help.child.pid } : {}),
+        error: errorMessage,
+        ...(stdout ? { stdoutTail: stdout } : {}),
+        ...(stderr ? { stderrTail: stderr } : {})
+      });
+
+      if (help) {
+        await this.killPrewarmChild(help);
+        // The venv carried a valid marker yet its entry point exited non-zero (a
+        // removed interpreter that still resolves, damaged site-packages).
+        // Take it out of service so the next attempt rebuilds it; the breaker
+        // bounds how often that happens. A spawn error or signal death keeps the
+        // marker and counts toward the breaker only.
+        if (venv && error instanceof ChromaMcpPrewarmExitError && error.venvIsBroken) {
+          invalidateChromaMcpVenv(venv);
+        }
+      }
+
+      // Reclaim the half-built env this failed attempt may have leaked, so a
+      // retry loop cannot fill the disk on NTFS (#4108). Runs after the kill so
+      // our own scratch dir is no longer held open.
+      ChromaMcpManager.startUvBuildsScratchSweep(preflightEnv);
+
+      const unavailableMessage = `chroma-mcp prewarm failed: ${errorMessage}`;
+      recordUvxVectorSearchUnavailable(unavailableMessage);
+      throw new ChromaUnavailableError(unavailableMessage, error instanceof Error ? error : undefined);
+    } finally {
+      help?.dispose();
+      if (ownChild && this.activePrewarmChild === ownChild) {
+        this.activePrewarmChild = null;
+        this.activePrewarmTracked = null;
+      }
+    }
+  }
+
+  /** Build or reuse the venv. Every child it spawns is tracked so stop() can tree-kill it. */
+  private provisionVenv(
+    env: Record<string, string>,
+    pythonVersion: string,
+    connectionGeneration: number,
+    onChild: (child: ChildProcess) => void,
+  ): Promise<ChromaMcpVenv> {
+    if (ChromaMcpManager.venvProvisioner) {
+      return ChromaMcpManager.venvProvisioner(env);
+    }
+    return ensureChromaMcpVenv({
+      baseDir: paths.chromaMcpVenvs(),
+      pythonVersion,
+      // A host behind a TLS-intercepting proxy needs the combined bundle for uv's downloads too.
+      env: ChromaMcpManager.withCertEnv(env, ChromaMcpManager.readFreshCombinedCert()),
+      resolveUv: () => resolveUvCommand({
+        homedir: os.homedir,
+        override: ChromaMcpManager.uvxPathSetting(),
+        platform: process.platform,
+        env,
+      }),
+      timeoutMs: CHROMA_VENV_STEP_TIMEOUT_MS,
+      isCancelled: () => this.connectionGeneration !== connectionGeneration,
+      onChildSpawn: child => {
+        onChild(child);
+        this.activePrewarmChild = child;
+        this.activePrewarmTracked = trackChild(child);
+      },
+    });
+  }
+
+  /** Spawn `<entry> --help`, which imports chromadb and so proves the venv launches. */
+  private spawnPrewarmHelp(
+    entry: string,
+    env: Record<string, string>,
+    timeoutMs: number,
+    connectionGeneration: number,
+  ): PrewarmHelpRun {
+    const child = spawn(entry, ['--help'], {
       cwd: os.homedir(),
       env,
       shell: false,
@@ -1316,8 +1452,8 @@ export class ChromaMcpManager {
       windowsHide: process.platform === 'win32',
     });
     this.activePrewarmChild = child;
-    const prewarmTracked = trackChild(child);
-    this.activePrewarmTracked = prewarmTracked;
+    const tracked = trackChild(child);
+    this.activePrewarmTracked = tracked;
 
     const stdoutTail = ChromaMcpManager.captureOutputTail(child.stdout);
     const stderrTail = ChromaMcpManager.captureOutputTail(child.stderr);
@@ -1329,7 +1465,7 @@ export class ChromaMcpManager {
           reject(new ChromaMcpConnectionCancelledError());
           return;
         }
-        reject(error);
+        reject(new ChromaMcpPrewarmExitError(`chroma-mcp prewarm failed to start: ${error.message}`));
       });
       child.once('close', (code: number | null, signal: NodeJS.Signals | null) => {
         if (this.connectionGeneration !== connectionGeneration) {
@@ -1340,7 +1476,11 @@ export class ChromaMcpManager {
           resolve();
           return;
         }
-        reject(new Error(`chroma-mcp prewarm exited with code ${code ?? 'null'}${signal ? ` signal ${signal}` : ''}`));
+        const venvIsBroken = typeof code === 'number' && code !== 0;
+        reject(new ChromaMcpPrewarmExitError(
+          `chroma-mcp prewarm exited with code ${code ?? 'null'}${signal ? ` signal ${signal}` : ''}`,
+          venvIsBroken,
+        ));
       });
     });
     const timeoutPromise = new Promise<never>((_, reject) => {
@@ -1350,82 +1490,36 @@ export class ChromaMcpManager {
       );
     });
 
-    try {
-      await Promise.race([exitPromise, timeoutPromise]);
-      this.assertConnectionNotCancelled(connectionGeneration);
-      this.consecutivePrewarmFailures = 0;
-      logger.debug('CHROMA_MCP', 'chroma-mcp uvx prewarm completed');
-      if (!this.sweptUvBuildsScratchAfterSuccess) {
-        // A host that recovered (e.g. once UV_LINK_MODE=copy lets installs
-        // finish) still carries every scratch dir its failed attempts leaked,
-        // and a sweep that ran only on failure would never reclaim them.
-        this.sweptUvBuildsScratchAfterSuccess = true;
-        ChromaMcpManager.startUvBuildsScratchSweep(env);
-      }
-    } catch (error) {
-      if (error instanceof ChromaMcpConnectionCancelledError) {
-        logger.debug('CHROMA_MCP', 'chroma-mcp uvx prewarm cancelled during shutdown');
-        // A cancelled build is killed but not cleaned up by uv, so its scratch
-        // dir leaks too. Sweep here as well so repeated shutdowns/reconnects
-        // cannot accumulate abandoned builds (#4108).
-        ChromaMcpManager.startUvBuildsScratchSweep(env);
-        throw error;
-      }
-      this.assertConnectionNotCancelled(connectionGeneration);
-      this.consecutivePrewarmFailures += 1;
-      if (this.consecutivePrewarmFailures >= CHROMA_PREWARM_MAX_CONSECUTIVE_FAILURES) {
-        // Mark when the breaker opened (or re-opened after a failed probe) so
-        // the half-open cooldown is measured from the latest failure.
-        this.prewarmBreakerOpenedAt = Date.now();
-      }
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const pid = child.pid;
-      const stdout = stdoutTail();
-      const stderr = stderrTail();
-      logger.warn('CHROMA_MCP', 'chroma-mcp uvx prewarm failed', {
-        command,
-        args: args.join(' '),
-        timeoutMs,
-        attempt: this.prewarmAttempts,
-        consecutiveFailures: this.consecutivePrewarmFailures,
-        ...(pid ? { pid } : {}),
-        error: errorMessage,
-        ...(stdout ? { stdoutTail: stdout } : {}),
-        ...(stderr ? { stderrTail: stderr } : {})
-      });
-
-      if (pid) {
-        try {
-          // Token from spawn time: by here the prewarm may already have exited
-          // (that is often WHY we are in this branch), so self-capture would
-          // read a replacement rather than the child we spawned.
-          await killProcessTree(pid, { expectedStartToken: prewarmTracked?.startToken ?? null });
-        } catch (killError) {
-          logger.debug('CHROMA_MCP', 'prewarm process tree kill finished (best-effort)', {
-            pid,
-            error: killError instanceof Error ? killError.message : String(killError)
-          });
+    return {
+      child,
+      tracked,
+      stdoutTail,
+      stderrTail,
+      done: Promise.race([exitPromise, timeoutPromise]),
+      dispose: () => {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
         }
-      } else {
-        try { child.kill('SIGKILL'); } catch { /* already dead */ }
-      }
+      },
+    };
+  }
 
-      // Reclaim the half-built env this failed attempt may have leaked, so a
-      // retry loop cannot fill the disk on NTFS (#4108). Runs after the kill so
-      // our own scratch dir is no longer held open.
-      ChromaMcpManager.startUvBuildsScratchSweep(env);
-
-      const unavailableMessage = `chroma-mcp prewarm failed: ${errorMessage}`;
-      recordUvxVectorSearchUnavailable(unavailableMessage);
-      throw new ChromaUnavailableError(unavailableMessage, error instanceof Error ? error : undefined);
-    } finally {
-      if (timeoutId) {
-        clearTimeout(timeoutId);
+  private async killPrewarmChild(help: PrewarmHelpRun): Promise<void> {
+    const pid = help.child.pid;
+    if (pid) {
+      try {
+        // Token from spawn time: by here the prewarm may already have exited
+        // (that is often WHY we are in this branch), so self-capture would
+        // read a replacement rather than the child we spawned.
+        await killProcessTree(pid, { expectedStartToken: help.tracked?.startToken ?? null });
+      } catch (killError) {
+        logger.debug('CHROMA_MCP', 'prewarm process tree kill finished (best-effort)', {
+          pid,
+          error: killError instanceof Error ? killError.message : String(killError)
+        });
       }
-      if (this.activePrewarmChild === child) {
-        this.activePrewarmChild = null;
-        this.activePrewarmTracked = null;
-      }
+    } else {
+      try { help.child.kill('SIGKILL'); } catch { /* already dead */ }
     }
   }
 
@@ -1545,7 +1639,7 @@ export class ChromaMcpManager {
       }
 
       // Tree-kill the dying subprocess before reconnect. Previously this path
-      // just nulled the handle, which on Linux leaks the uv/python/chroma-mcp
+      // just nulled the handle, which on Linux leaks the chroma-mcp
       // descendants every time a transport error happens (#2313). When its
       // teardown is already under way (an unexpected close, or a restart for
       // a hung read that cut this call off) or the subprocess was replaced,
@@ -1754,9 +1848,8 @@ export class ChromaMcpManager {
    * Why this is the singleton invariant: every code path that intends to
    * abandon `this.transport` / `this.client` (reconnect, transport error,
    * connect-timeout, onclose, stop()) MUST funnel through here. The MCP
-   * SDK's transport.close() only signals the direct child (uvx); on Linux
-   * the grandchildren (uv, python, chroma-mcp) re-parent to init and
-   * accumulate. Calling killProcessTree() against the captured PID before
+   * SDK's transport.close() only signals the direct child; any grandchildren
+   * it forked re-parent to init and accumulate. Calling killProcessTree() against the captured PID before
    * we drop the reference is the only way to guarantee at most one
    * chroma-mcp subprocess tree exists per worker process.
    *
@@ -1787,7 +1880,7 @@ export class ChromaMcpManager {
     // re-parent and drop out of the walk, so a post-mortem scan finds nothing
     // to reap. collectDescendantPids() enumerates on Windows too — a
     // POSIX-only walk returned [] there and left the chain untracked.
-    // The ROOT's identity, captured BEFORE close(). uvx can exit during the
+    // The ROOT's identity, captured BEFORE close(). The child can exit during the
     // close, and on Windows the escalation below is unconditional — so without
     // this, a reused PID would be handed to `taskkill /PID <pid> /T /F`, force
     // terminating an unrelated process AND its entire descendant tree.
@@ -1815,7 +1908,7 @@ export class ChromaMcpManager {
     //
     // On Windows the second risk dominates and cannot be handled by the
     // exitCode check at all: close() ends in TerminateProcess against ONE pid,
-    // so uvx.exe dies while uv -> python -> chroma-mcp keep running. Reading
+    // so the root dies while anything it forked keeps running. Reading
     // exitCode there would skip the `taskkill /T /F` that is the only thing
     // able to reach them. So win32 always escalates; taskkill against an
     // already-dead pid is the tolerated not-found case, not an error.
@@ -1840,8 +1933,8 @@ export class ChromaMcpManager {
 
     // Re-scan AFTER the close and union with the pre-close snapshot.
     //
-    // The pre-close snapshot alone leaves a hole: if the walk ran before uvx
-    // had forked `uv`, the snapshot is empty. Re-collecting here catches any
+    // The pre-close snapshot alone leaves a hole: if the walk ran before the
+    // root had forked a child, the snapshot is empty. Re-collecting here catches any
     // layer that became visible after the first walk and is still reachable
     // from the root. Descendants re-parent once the root is gone, so this
     // second walk is not guaranteed to see everything — which is exactly why
@@ -2010,8 +2103,8 @@ export class ChromaMcpManager {
    * Gracefully stop the MCP connection and kill the chroma-mcp subprocess tree.
    *
    * The MCP SDK's client.close() sends stdin close -> SIGTERM -> SIGKILL to the
-   * direct child (uvx), but the spawn chain (uvx -> uv -> python -> chroma-mcp)
-   * can leave descendants orphaned because MCP SDK does not use process groups.
+   * direct child (the venv's chroma-mcp python process), but anything it forks
+   * can be left orphaned because MCP SDK does not use process groups.
    *
    * Fix: kill the entire process tree rooted at the direct child PID BEFORE
    * closing the MCP client, ensuring no orphan python/chroma-mcp processes
@@ -2049,9 +2142,9 @@ export class ChromaMcpManager {
     ChromaMcpManager.instance = null;
   }
 
-  private getCombinedCertPath(): string | undefined {
+  /** The combined certificate bundle, when one was written in the last 24 hours. */
+  private static readFreshCombinedCert(): string | undefined {
     const combinedCertPath = paths.combinedCerts();
-
     if (fs.existsSync(combinedCertPath)) {
       const stats = fs.statSync(combinedCertPath);
       const ageMs = Date.now() - stats.mtimeMs;
@@ -2059,6 +2152,32 @@ export class ChromaMcpManager {
         return combinedCertPath;
       }
     }
+    return undefined;
+  }
+
+  private static withCertEnv(env: Record<string, string>, certPath: string | undefined): Record<string, string> {
+    if (!certPath) {
+      return env;
+    }
+    return {
+      ...env,
+      SSL_CERT_FILE: certPath,
+      REQUESTS_CA_BUNDLE: certPath,
+      CURL_CA_BUNDLE: certPath,
+      NODE_EXTRA_CA_CERTS: certPath
+    };
+  }
+
+  /**
+   * A Zscaler-aware bundle (certifi plus the keychain's Zscaler root), or a fresh cached one. The
+   * certifi file comes from the venv's own python, so this runs only after provisioning.
+   */
+  private getCombinedCertPath(venv: ChromaMcpVenv, env: Record<string, string>): string | undefined {
+    const cachedCertPath = ChromaMcpManager.readFreshCombinedCert();
+    if (cachedCertPath) {
+      return cachedCertPath;
+    }
+    const combinedCertPath = paths.combinedCerts();
 
     if (process.platform !== 'darwin') {
       return undefined;
@@ -2067,12 +2186,13 @@ export class ChromaMcpManager {
     try {
       let certifiPath: string | undefined;
       try {
-        certifiPath = execSync(
-          'uvx --with certifi python -c "import certifi; print(certifi.where())"',
-          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 10000 }
+        certifiPath = execFileSync(
+          venv.python,
+          ['-c', 'import certifi; print(certifi.where())'],
+          { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 10000, env }
         ).trim();
       } catch (error) {
-        logger.debug('CHROMA_MCP', 'Failed to resolve certifi path via uvx', {
+        logger.debug('CHROMA_MCP', 'Failed to resolve certifi path via the chroma-mcp venv', {
           error: error instanceof Error ? error.message : String(error)
         });
         return undefined;
@@ -2126,12 +2246,12 @@ export class ChromaMcpManager {
   }
 
   /**
-   * uv installs `uvx` to a per-user bin dir that is often NOT on the PATH the
+   * uv installs `uv` to a per-user bin dir that is often NOT on the PATH the
    * worker inherited (the worker is spawned by the host with a minimal env that
    * predates the user adding uv to PATH). Without it, `uvx`/`cmd /c uvx` dies
    * with "not recognized" in ~25ms and semantic search silently falls back to
    * keyword (#2790). Prepend uv's known bin dirs and the macOS Homebrew bins so
-   * the chroma child can always resolve uvx. Only dirs that exist are added.
+   * the provisioning children can always resolve uv. Only dirs that exist are added.
    */
   private static uvBinDirs(): string[] {
     return getUvxBinDirs({
@@ -2150,95 +2270,13 @@ export class ChromaMcpManager {
   }
 
   /**
-   * Resolve the command used to launch uvx.
-   *
-   * On Windows we MUST spawn uvx.exe DIRECTLY rather than via a `cmd.exe` wrapper:
-   * cmd.exe parses the `>`/`<` in the dep-override specs (onnxruntime>=1.20,
-   * protobuf<7) as shell redirection before uvx sees them, and Node's
-   * child_process arg-quoting for cmd.exe re-mangles even pre-quoted args, so
-   * cmd.exe dies with "The directory name is invalid" in ~10ms. The MCP
-   * transport then reports "Connection closed", the manager backs off, and
-   * semantic search silently degrades to keyword-only (#2696 follow-up).
-   *
-   * Node's shell-less spawn won't resolve a bare `uvx` via PATHEXT on Windows,
-   * so we resolve the absolute path to uvx.exe from the same uv bin dirs that
-   * ensureUvOnPath() adds to the child PATH (honouring CLAUDE_MEM_CHROMA_UVX_PATH
-   * when it points straight at a binary), falling back to bare 'uvx.exe'.
+   * Replace the venv provisioner (tests): the real one would run uv and install ~400 MB.
+   * null restores it.
    */
-  static resolveUvxCommand(platform: NodeJS.Platform = process.platform): string {
-    if (platform !== 'win32') {
-      return 'uvx';
-    }
-    const override = ChromaMcpManager.uvxPathSetting();
-    if (override) {
-      try {
-        if (fs.existsSync(override) && fs.statSync(override).isFile()) {
-          return override;
-        }
-      } catch {
-        // fall through to scanning the known uv bin dirs
-      }
-    }
-    for (const dir of ChromaMcpManager.uvBinDirs()) {
-      const candidate = path.join(dir, 'uvx.exe');
-      try {
-        if (fs.existsSync(candidate)) {
-          return candidate;
-        }
-      } catch {
-        // ignore and try the next candidate
-      }
-    }
-    return 'uvx.exe';
-  }
-
-  private static isUvxAvailable(
-    command: string,
-    env: Record<string, string>,
-    platform: NodeJS.Platform,
-  ): boolean {
-    if (ChromaMcpManager.uvxAvailabilityProbe) {
-      return ChromaMcpManager.uvxAvailabilityProbe(command, env, platform);
-    }
-
-    const executableNames = platform === 'win32' && !command.toLowerCase().endsWith('.exe')
-      ? [command, `${command}.exe`]
-      : [command];
-
-    if (command.includes('/') || command.includes('\\')) {
-      return executableNames.some(candidate => {
-        try {
-          return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
-        } catch (error) {
-          logger.debug('CHROMA_MCP', 'Failed to stat uvx candidate path', { candidate }, error instanceof Error ? error : new Error(String(error)));
-          return false;
-        }
-      });
-    }
-
-    const sep = platform === 'win32' ? ';' : ':';
-    const pathKey = Object.keys(env).find(k => k.toLowerCase() === 'path') ?? 'PATH';
-    const dirs = (env[pathKey] ?? '').split(sep).filter(Boolean);
-
-    for (const dir of dirs) {
-      for (const name of executableNames) {
-        const candidate = path.join(dir, name);
-        try {
-          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-            return true;
-          }
-        } catch {
-          // Try the next PATH entry.
-        }
-      }
-    }
-    return false;
-  }
-
-  static setUvxAvailabilityProbeForTesting(
-    probe: ((command: string, env: Record<string, string>, platform: NodeJS.Platform) => boolean) | null,
+  static setVenvProvisionerForTesting(
+    provisioner: ((env: Record<string, string>) => Promise<ChromaMcpVenv>) | null,
   ): void {
-    ChromaMcpManager.uvxAvailabilityProbe = probe;
+    ChromaMcpManager.venvProvisioner = provisioner;
   }
 
   /**
@@ -2280,13 +2318,14 @@ export class ChromaMcpManager {
       }
     }
 
-    // Ensure uvx is resolvable even if the worker's inherited PATH omits uv's
+    // Ensure uv is resolvable even if the worker's inherited PATH omits uv's
     // bin dir (#2790).
     ChromaMcpManager.ensureUvOnPath(baseEnv);
 
     // Never let an activated venv / conda shell leak its interpreter into the
-    // uvx child (#3552). This is THE spawn env for chroma-mcp, so this is the
-    // call that actually fixes the numpy ABI clash.
+    // child (#3552). This is THE spawn env for chroma-mcp and for the uv
+    // provisioning children, so this is the call that actually fixes the
+    // numpy ABI clash.
     stripForeignPythonEnv(baseEnv);
 
     // On NTFS, uv installs cached files into each build env with hardlinks, but
@@ -2295,7 +2334,9 @@ export class ChromaMcpManager {
     // half-built env — over time this fills the disk (#4108). `copy` link mode
     // trades a little extra space for installs that actually complete on
     // Windows: offline install succeeds in ~15s under copy, fails in ~3s without
-    // it. Only a default: an explicit UV_LINK_MODE still wins. Windows env names
+    // it. Only a default for children that inherit it: the provisioning commands
+    // pass `--link-mode copy` themselves, which beats any UV_LINK_MODE. An explicit
+    // UV_LINK_MODE still wins over this default. Windows env names
     // are case-insensitive, so a lowercase `uv_link_mode` counts as set too —
     // otherwise we would add a duplicate uppercase key the user did not choose.
     if (process.platform === 'win32'
@@ -2316,10 +2357,10 @@ export class ChromaMcpManager {
     return baseEnv;
   }
 
-  private getSpawnEnv(preflightEnv?: Record<string, string>): Record<string, string> {
-    const baseEnv = preflightEnv ? { ...preflightEnv } : ChromaMcpManager.getUvxPreflightEnv();
+  private getSpawnEnv(preflightEnv: Record<string, string>, venv: ChromaMcpVenv): Record<string, string> {
+    const baseEnv = { ...preflightEnv };
 
-    const combinedCertPath = this.getCombinedCertPath();
+    const combinedCertPath = this.getCombinedCertPath(venv, baseEnv);
     if (!combinedCertPath) {
       return baseEnv;
     }
@@ -2328,13 +2369,7 @@ export class ChromaMcpManager {
       certPath: combinedCertPath
     });
 
-    return {
-      ...baseEnv,
-      SSL_CERT_FILE: combinedCertPath,
-      REQUESTS_CA_BUNDLE: combinedCertPath,
-      CURL_CA_BUNDLE: combinedCertPath,
-      NODE_EXTRA_CA_CERTS: combinedCertPath
-    };
+    return ChromaMcpManager.withCertEnv(baseEnv, combinedCertPath);
   }
 
   private registerManagedProcess(): void {
@@ -2346,7 +2381,7 @@ export class ChromaMcpManager {
 
     // Register with pgid so the supervisor's shutdown cascade can use
     // process-group signaling (kill(-pgid, signal)) to tear down the
-    // entire spawn chain (uvx -> uv -> python -> chroma-mcp) in one
+    // chroma-mcp process and anything it forks in one
     // syscall, matching the SDK subprocess pattern in process-registry.ts.
     //
     // Note: MCP SDK's StdioClientTransport does NOT use detached:true,

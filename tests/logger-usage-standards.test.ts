@@ -18,6 +18,7 @@ const EXCLUDED_PATTERNS = [
   /hook-response\.ts$/,  // Pure data structure
   /hook-constants\.ts$/, // Pure constants
   /paths\.ts$/,          // Path utilities
+  /chroma-mcp-lock\.ts$/, // Generated constant (the embedded requirements lock), no behavior to log
   /bun-path\.ts$/,       // Path utilities
   /migrations\.ts$/,     // Database migrations (console.log for migration output)
   /worker-service\.ts$/, // CLI entry point with interactive setup wizard (console.log for user prompts)

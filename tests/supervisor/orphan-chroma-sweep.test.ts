@@ -127,6 +127,64 @@ describe('findOrphanedChromaRoots', () => {
   });
 });
 
+describe('findOrphanedChromaRoots: the claude-mem-owned venv tree (brw-9gqf2c)', () => {
+  const DATA = '/Users/x/.claude-mem';
+  const HASH_DIR = `${DATA}/chroma-mcp/87848be0fe1c4bd3`;
+  const VENV_PY = `${HASH_DIR}/bin/python ${HASH_DIR}/bin/chroma-mcp --client-type persistent --data-dir ${DATA}/chroma`;
+  const rowsFor = (...extra: ProcessRow[]): ProcessRow[] => [
+    { pid: 1, ppid: 0, command: '/sbin/launchd' },
+    { pid: SELF, ppid: 1, command: 'bun plugin/scripts/worker-service.cjs start' },
+    ...extra,
+  ];
+  const find = (rows: ProcessRow[]) => findOrphanedChromaRoots(rows, { isAlive: (pid) => rows.some((r) => r.pid === pid), selfPid: SELF });
+
+  it('reaps a venv sidecar orphaned to PID 1, but never the live worker\'s own', () => {
+    const { orphans, roots } = find(rowsFor(
+      { pid: 9001, ppid: 1, command: VENV_PY },
+      { pid: 9101, ppid: SELF, command: VENV_PY },
+    ));
+    expect(roots.map((r) => r.pid).sort()).toEqual([9001, 9101]);
+    expect(orphans.map((r) => r.pid)).toEqual([9001]);
+  });
+
+  it('still matches a tree the previous uvx launch left behind', () => {
+    const { orphans } = find(rowsFor(
+      { pid: 6001, ppid: 1, command: UVX },
+      { pid: 6003, ppid: 6001, command: PY },
+    ));
+    expect(orphans.map((r) => r.pid)).toEqual([6001]);
+  });
+
+  it('reaps an orphaned provisioning child, which names the chroma-mcp build dir', () => {
+    const { orphans } = find(rowsFor({
+      pid: 9201,
+      ppid: 1,
+      command: `/opt/homebrew/bin/uv pip sync --python ${DATA}/chroma-mcp/87848be0fe1c4bd3.tmp-77-ab12/bin/python --link-mode copy --require-hashes ${DATA}/chroma-mcp/87848be0fe1c4bd3.tmp-77-ab12/requirements.lock`,
+    }));
+    expect(orphans.map((r) => r.pid)).toEqual([9201]);
+  });
+
+  it('matches a data dir with spaces in it', () => {
+    const spaced = '/Users/Jane Doe/.claude-mem/chroma-mcp/87848be0fe1c4bd3';
+    const { orphans } = find(rowsFor({
+      pid: 9301,
+      ppid: 1,
+      command: `${spaced}/bin/python ${spaced}/bin/chroma-mcp --client-type persistent`,
+    }));
+    expect(orphans.map((r) => r.pid)).toEqual([9301]);
+  });
+
+  it('never matches an editor or pager open on a file under the venv dir or named chroma-mcp-*', () => {
+    const { matched } = find(rowsFor(
+      { pid: 9401, ppid: 1, command: `code ${DATA}/chroma-mcp/notes.md` },
+      { pid: 9402, ppid: 1, command: `vim ${DATA}/chroma-mcp/87848be0fe1c4bd3/pyvenv.cfg` },
+      { pid: 9403, ppid: 1, command: 'vim /Users/x/notes/chroma-mcp-incident.md' },
+      { pid: 9404, ppid: 1, command: `less ${DATA}/chroma-mcp/87848be0fe1c4bd3/requirements.lock` },
+    ));
+    expect(matched).toEqual([]);
+  });
+});
+
 describe('sweepOrphanedChromaTrees', () => {
   it('kills each orphan root exactly once and leaves owned trees and children alone', async () => {
     const killed: number[] = [];

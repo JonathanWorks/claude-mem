@@ -3,7 +3,10 @@
  *
  * Why this exists (#3905, #3301, #3175). When a worker dies without running its shutdown
  * cascade — SIGKILL from a version-mismatch recycle, OOM, `kill -9`, a deadline that fires before
- * teardown — its `uvx -> uv -> python chroma-mcp` tree survives and reparents to PID 1. The
+ * teardown — its chroma-mcp tree survives and reparents to PID 1. The tree used to be
+ * `uvx -> uv -> python chroma-mcp`; it is now the single process
+ * `<dataDir>/chroma-mcp/<hash>/bin/python <dataDir>/chroma-mcp/<hash>/bin/chroma-mcp ...`, and trees
+ * the previous generation left behind still carry the old uvx shape, so both are matched. The
  * supervisor registry keeps Chroma under one fixed key, so the successor's first spawn overwrites
  * the only record of that tree. From then on nothing in the process can find it: the registry
  * reapers (#3178, #3302) operate on rows, and the row is gone. Machines have been measured with
@@ -41,12 +44,17 @@ export interface ProcessRow {
 }
 
 /**
- * The launch signature. ChromaMcpManager spawns `uvx ... chroma-mcp ...` directly, and every
- * process in the resulting tree carries `chroma-mcp` in its command line: `uvx`, then `uv tool
- * uvx`, then `.../python3.x .../bin/chroma-mcp`. Two constraints, each for a reason: the executable
- * must be uvx, uv or python, so an editor open on a file named `chroma-mcp-incident.md` under PID 1
- * is never a candidate; and `chroma-mcp` may appear anywhere after it, so the python grandchild,
- * the process that actually holds the memory, is matched too.
+ * The launch signature. ChromaMcpManager spawns `<dataDir>/chroma-mcp/<hash>/bin/chroma-mcp`, which
+ * runs as `.../bin/python .../bin/chroma-mcp --client-type ...`. Trees from the previous uvx launch
+ * carry `chroma-mcp` in every process too: `uvx`, then `uv tool uvx`, then `.../python3.x
+ * .../bin/chroma-mcp`. Two constraints, each for a reason: the executable must be uvx, uv or
+ * python, so an editor open on a file named `chroma-mcp-incident.md`, or on a file under
+ * `<dataDir>/chroma-mcp/`, is never a candidate; and `chroma-mcp` may appear anywhere after it, so
+ * the python process that actually holds the memory is matched.
+ *
+ * A `uv venv` / `uv pip sync` provisioning child matches as well, because its arguments name the
+ * `<dataDir>/chroma-mcp/<hash>.tmp-*` build directory. That is intended: one orphaned by a dead
+ * worker is a stalled half-build and is reaped like any other.
  */
 export const CHROMA_LAUNCH_SIGNATURE = /(?:^|\/)(?:uvx|uv|python[\d.]*)(?:\s|$).*chroma-mcp/;
 

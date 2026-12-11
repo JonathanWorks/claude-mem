@@ -14,7 +14,7 @@ const _require = typeof __filename !== 'undefined'
   : createRequire(import.meta.url);
 
 // tree-sitter-cli installs `tree-sitter.exe` on Windows, not a bare `tree-sitter`
-// (see ChromaMcpManager.resolveUvxCommand for the same platform-suffix idiom).
+// (see resolveUvCommand in shared/uvx-bin-dirs for the same platform-suffix idiom).
 // Without the `.exe` suffix the existsSync check below always misses on Windows,
 // silently falling through to a bare `tree-sitter` that may not be on PATH —
 // smart file parsing then returns empty results with no error.

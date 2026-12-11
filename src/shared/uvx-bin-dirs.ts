@@ -51,3 +51,28 @@ export function getUvxBinDirs(options: UvxBinDirOptions = {}): string[] {
   const resolved = dirs.map(dir => isFile(dir) ? path.dirname(dir) : dir);
   return [...new Set(resolved)];
 }
+
+/**
+ * Absolute path to `uv` (`uv.exe` on Windows): the first uv bin dir that holds it, then the entries
+ * of PATH, else null. Node's shell-less spawn will not resolve a bare `uv` through PATHEXT on
+ * Windows, so the path is resolved here rather than left to the spawn.
+ */
+export function resolveUvCommand(options: UvxBinDirOptions = {}): string | null {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const isFile = options.isFile ?? defaultIsFile;
+  const executable = platform === 'win32' ? 'uv.exe' : 'uv';
+
+  const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path');
+  const pathDirs = (pathKey ? env[pathKey] ?? '' : '')
+    .split(platform === 'win32' ? ';' : ':')
+    .filter(Boolean);
+
+  for (const dir of [...getUvxBinDirs(options), ...pathDirs]) {
+    const candidate = path.join(dir, executable);
+    if (isFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}

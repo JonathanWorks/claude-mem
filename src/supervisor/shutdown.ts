@@ -23,9 +23,11 @@ export async function runShutdownCascade(options: ShutdownCascadeOptions): Promi
   // Descendants snapshotted BEFORE the SIGTERM phase.
   //
   // The survivor scan below used to test `isPidAlive(record.pid)` — the ROOT
-  // only. When uvx accepts the initial SIGTERM and exits cleanly, the record
+  // only. When the root accepts the initial SIGTERM and exits cleanly, the record
   // stops looking like a survivor, so the SIGKILL phase never runs even though
-  // uv/python/chroma-mcp have re-parented and are still alive. That made the
+  // anything it forked has re-parented and is still alive (chroma-mcp used to run
+  // behind a `uvx -> uv -> python` chain; now it is the venv's python process
+  // alone, and the tree walk stays correct for that one-process tree). That made the
   // force phase unreachable in exactly the case it exists for (#3482), so
   // liveness has to be evaluated over the whole tree, and the tree has to be
   // recorded while the root is still around to enumerate it from.
@@ -267,8 +269,9 @@ async function signalProcess(record: ManagedProcessRecord, signal: 'SIGTERM' | '
     // pgid is recorded as the child's own pid, but chroma-mcp is spawned
     // WITHOUT `detached`, so it shares the worker's group and is not a group
     // leader — kill(-pid) therefore ESRCHes and always lands here. A bare
-    // per-pid signal orphans the uvx -> uv -> python chain exactly like the
-    // recycle path did (#3482).
+    // per-pid signal orphans a child's descendants exactly like the recycle path
+    // did (#3482). Today the chroma tree is the venv's single python process, so
+    // the per-pid signal is enough and the tree-kill below is a safety net.
     //
     // The SIGTERM phase stays a single signal so the caller's 5s grace window
     // means something. The SIGKILL phase is the force phase — that window has
