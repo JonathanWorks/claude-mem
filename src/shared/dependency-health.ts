@@ -69,6 +69,13 @@ export const CHROMA_VECTOR_SEARCH_REMEDIATION =
   'Stop the other claude-mem worker using the same Chroma data directory, or configure a distinct ' +
   'CLAUDE_MEM_DATA_DIR / remote Chroma instance, then restart claude-mem.';
 
+export const CHROMA_INDEX_CORRUPT_REMEDIATION =
+  'A Chroma HNSW segment failed its integrity check, so Chroma is off for this run (search uses SQLite). ' +
+  'Recovery is manual: claude-mem does not rebuild the vector index while Chroma is off, and it never ' +
+  'deletes, moves or rewrites a segment itself. Moving only the named segment directory does not rebuild ' +
+  'the index, because chroma.sqlite3 still references that segment and chroma-sync-state.json still marks ' +
+  'its rows as synced. Back up the Chroma data directory before changing anything in it.';
+
 const statuses = new Map<DependencyName, DependencyStatus>();
 
 export interface DependencyHealthSnapshot {

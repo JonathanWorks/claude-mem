@@ -5,6 +5,7 @@ import { ChromaMcpManager } from '../../../sync/ChromaMcpManager.js';
 import { logger } from '../../../../utils/logger.js';
 import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../../../shared/paths.js';
+import { getChromaRunDisable, isChromaEnabledForRun } from '../../../sync/chroma-run-gate.js';
 
 export class ChromaRoutes extends BaseRouteHandler {
   setupRoutes(app: express.Application): void {
@@ -13,7 +14,7 @@ export class ChromaRoutes extends BaseRouteHandler {
 
   private handleGetStatus = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const chromaEnabled = settings.CLAUDE_MEM_CHROMA_ENABLED !== 'false';
+    const chromaEnabled = isChromaEnabledForRun(settings);
 
     const deepRaw = req.query.deep;
     const deepEnabled =
@@ -26,7 +27,7 @@ export class ChromaRoutes extends BaseRouteHandler {
         status: 'disabled',
         connected: false,
         timestamp: new Date().toISOString(),
-        details: 'Chroma is disabled via CLAUDE_MEM_CHROMA_ENABLED=false',
+        details: getChromaRunDisable()?.message ?? 'Chroma is disabled via CLAUDE_MEM_CHROMA_ENABLED=false',
         deep: deepEnabled
       });
       return;

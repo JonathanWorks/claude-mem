@@ -24,7 +24,7 @@ import { getUptimeSeconds } from '../../shared/uptime.js';
 import { snapshotDependencyHealth, type DependencyHealthSnapshot } from '../../shared/dependency-health.js';
 import { globalRateLimitStore } from '../worker/RateLimitStore.js';
 import type { ObservationQueueHealth } from '../../server/queue/queue-health-types.js';
-import type { ChromaCrashState } from '../sync/ChromaMcpManager.js';
+import type { ChromaCrashState, ChromaStorageStatus } from '../sync/ChromaMcpManager.js';
 import { clearWindowsListenSocketInherit } from '../../shared/windows-listen-socket.js';
 import { TERMINAL_INIT_PHASES, type InitPhaseSource, type InitPhaseState } from './init-phase.js';
 
@@ -134,6 +134,8 @@ export interface ServerOptions {
   getAiStatus: () => AiStatus;
   getDependencyHealth?: () => DependencyHealthSnapshot;
   getChromaCrashState?: () => ChromaCrashState | undefined;
+  /** Segment integrity, growth alarm and mutation-halt state for /api/health and the doctor. */
+  getChromaStorageStatus?: () => ChromaStorageStatus | undefined;
   preBodyParserRoutes?: RouteHandler[];
   getQueueHealth?: () => ObservationQueueHealth | null | Promise<ObservationQueueHealth | null>;
   // #2572 — when true, install a minimal set of hardening response headers
@@ -446,6 +448,7 @@ export class Server {
       const dependencyHealth = this.options.getDependencyHealth
         ? this.options.getDependencyHealth()
         : snapshotDependencyHealth();
+      const chromaStorage = this.options.getChromaStorageStatus?.();
       res.status(queueDegraded ? 503 : 200).json({
         status: queueDegraded ? 'degraded' : 'ok',
         ...(this.options.runtime ? { runtime: this.options.runtime } : {}),
@@ -460,6 +463,7 @@ export class Server {
         mcpReady: this.options.getMcpReady(),
         ai: this.options.getAiStatus(),
         dependencies: dependencyHealth,
+        ...(chromaStorage ? { chromaStorage } : {}),
         rateLimits: globalRateLimitStore.getMostRecentByWindow(),
         ...(queueHealth ? { queue: queueHealth } : {}),
       });
@@ -574,6 +578,7 @@ export class Server {
       const minutes = Math.floor((uptimeSeconds % 3600) / 60);
       const formattedUptime = hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
       const chromaCrashState = this.options.getChromaCrashState?.();
+      const chromaStorage = this.options.getChromaStorageStatus?.();
 
       res.json({
         supervisor: {
@@ -591,6 +596,7 @@ export class Server {
           ...(chromaCrashState
             ? { chroma: chromaCrashState }
             : {}),
+          ...(chromaStorage ? { chromaStorage } : {}),
         },
       });
     });

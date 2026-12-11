@@ -20,6 +20,8 @@ import { describeObserverAuthMethod } from './worker/observer-auth-method.js';
 import { logger } from '../utils/logger.js';
 import { ChromaMcpManager } from './sync/ChromaMcpManager.js';
 import { ChromaSync } from './sync/ChromaSync.js';
+import { ChromaGrowthAlarm } from './sync/chroma-growth-alarm.js';
+import { getChromaIntegrityStatus } from './sync/chroma-run-gate.js';
 import { openConfiguredSqliteDatabase } from './sqlite/connection.js';
 import { startEventLoopLagMonitor } from './sqlite/event-loop-lag.js';
 import { runBootSequence } from './worker/boot-sequence.js';
@@ -309,6 +311,7 @@ export class WorkerService implements WorkerRef {
   private promptSearch: BoundedPromptSearch | null = null;
 
   private chromaMcpManager: ChromaMcpManager | null = null;
+  private chromaGrowthAlarm: ChromaGrowthAlarm | null = null;
   private transcriptWatcher: TranscriptWatcher | null = null;
   private memoryFileWatcher: MemoryFileWatcher | null = null;
   private syncClient: SyncClient | null = null;
@@ -384,6 +387,11 @@ export class WorkerService implements WorkerRef {
       getChromaCrashState: () => this.chromaMcpManager
         ? { ...this.chromaMcpManager.getCrashState(), collectionDrop: ChromaSync.getLastCollectionDrop() }
         : undefined,
+      getChromaStorageStatus: () => this.chromaMcpManager
+        ? this.chromaMcpManager.getStorageStatus()
+        : getChromaIntegrityStatus().state === 'unchecked'
+          ? undefined
+          : { integrity: getChromaIntegrityStatus(), growthAlarm: { state: 'idle' }, mutationsHalted: null },
       onShutdown: (reason) => this.shutdown(reason ?? 'stop'),
       onRestart: () => this.shutdown('restart'),
       workerPath: __filename,
@@ -812,9 +820,19 @@ export class WorkerService implements WorkerRef {
       logger.info('WORKER', 'Checking for one-time CWD remap...');
       runOneTimeCwdRemap();
 
+      const localChromaDir = (settings.CLAUDE_MEM_CHROMA_MODE || 'local') === 'remote' ? null : paths.chroma();
       const chromaEnabled = settings.CLAUDE_MEM_CHROMA_ENABLED !== 'false';
       if (chromaEnabled) {
         this.chromaMcpManager = ChromaMcpManager.getInstance();
+        if (localChromaDir) {
+          const manager = this.chromaMcpManager;
+          this.chromaGrowthAlarm = new ChromaGrowthAlarm({
+            dataDir: localChromaDir,
+            haltMutations: (reason) => manager.haltMutations(reason),
+          });
+          manager.setGrowthAlarm(this.chromaGrowthAlarm);
+          this.chromaGrowthAlarm.start();
+        }
         logger.info('SYSTEM', 'ChromaMcpManager initialized (lazy - connects on first use)');
       } else {
         logger.info('SYSTEM', 'Chroma disabled via CLAUDE_MEM_CHROMA_ENABLED=false, skipping ChromaMcpManager');
@@ -1227,6 +1245,8 @@ export class WorkerService implements WorkerRef {
       beforeGracefulShutdown: async () => {
         this.workViewRoutes?.close();
         this.workViewRoutes = null;
+        this.chromaGrowthAlarm?.stop();
+        this.chromaGrowthAlarm = null;
         await this.promptSearch?.close();
         this.promptSearch = null;
         this.stopPendingSessionResume();
