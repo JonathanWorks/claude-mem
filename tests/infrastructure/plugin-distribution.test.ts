@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'bun:test';
+import { describe, it, expect, beforeAll } from 'bun:test';
 import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync, chmodSync, realpathSync } from 'fs';
 import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
@@ -545,6 +545,21 @@ describe('Plugin Distribution - package.json Files Field', () => {
     expect(packageJson.files).toContain('plugin/scripts/*.cjs');
     expect(packageJson.files).toContain('plugin/sqlite');
   });
+
+  // dist/ is gitignored and only produced by `npm run build`; build just the
+  // bug-report bundle on a fresh checkout so the tarball assertion is real.
+  beforeAll(async () => {
+    if (!existsSync(path.join(projectRoot, 'dist/bug-report/index.js'))) {
+      const { buildBugReportCli } = await import('../../scripts/build-bug-report.mjs');
+      const previousCwd = process.cwd();
+      process.chdir(projectRoot);
+      try {
+        await buildBugReportCli();
+      } finally {
+        process.chdir(previousCwd);
+      }
+    }
+  }, 60_000);
 
   it('npm tarball includes generated runtime entries and the Claude marketplace root manifests (#3424)', () => {
     const result = spawnSync('npm', ['pack', '--dry-run', '--json'], {

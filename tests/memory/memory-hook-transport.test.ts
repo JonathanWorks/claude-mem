@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -14,6 +14,22 @@ function readIndexRequest(request: Request): Record<string, unknown> {
   return { query: params.get('query'), project: params.get('project'), projects: params.get('projects'), limit: Number(params.get('limit')), type: params.get('type') };
 }
 
+// codex-hooks.json only trusts CLAUDE_PLUGIN_ROOT when `<root>/node_modules`
+// exists (#4763). A fresh checkout has no plugin/node_modules (CI installs it),
+// so mirror the plugin into a fixture root that always carries one.
+function codexPluginRoot(plugin: string, root: string): string {
+  const fixture = path.join(root, 'codex-plugin-root');
+  mkdirSync(fixture);
+  const linkType = process.platform === 'win32' ? 'junction' : undefined;
+  for (const child of readdirSync(plugin)) {
+    if (child === 'node_modules') continue;
+    symlinkSync(path.join(plugin, child), path.join(fixture, child), linkType);
+  }
+  const realModules = path.join(plugin, 'node_modules');
+  if (existsSync(realModules)) symlinkSync(realModules, path.join(fixture, 'node_modules'), linkType);
+  else mkdirSync(path.join(fixture, 'node_modules'));
+  return fixture;
+}
 
 describe('memory PreToolUse transport and platform output', () => {
   for (const platform of ['claude-code', 'codex']) {
@@ -83,7 +99,7 @@ describe('memory PreToolUse transport and platform output', () => {
       writeFileSync(path.join(data,'settings.json'),JSON.stringify({CLAUDE_MEM_WORKER_PORT:String(server.port),CLAUDE_MEM_WORKER_HOST:'127.0.0.1',CLAUDE_MEM_WORKER_AUTOSTART:'false',CLAUDE_MEM_MEMORY_WATCH_ROOTS:JSON.stringify([{path:notes,project:'personal'}])}));
       const env:Record<string,string>={};
       for(const [key,value] of Object.entries(process.env)) if(value!==undefined&&!key.startsWith('CLAUDE_MEM_')) env[key]=value;
-      env.CLAUDE_MEM_DATA_DIR=data; env.CLAUDE_CONFIG_DIR=path.join(root,'claude'); env.CLAUDE_PLUGIN_ROOT=plugin; env.DO_NOT_TRACK='1';
+      env.CLAUDE_MEM_DATA_DIR=data; env.CLAUDE_CONFIG_DIR=path.join(root,'claude'); env.CLAUDE_PLUGIN_ROOT=platform==='codex'?codexPluginRoot(plugin,root):plugin; env.DO_NOT_TRACK='1';
       const invoke=async (command:string) => {
         // Claude Code runs the exec-form entry (`claude-mem` + args) through the on-PATH launcher; run its bundle the same way.
         const launch=registered.args?[process.execPath,path.join(plugin,'scripts','claude-mem-launcher.cjs'),...registered.args]

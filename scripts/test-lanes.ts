@@ -12,6 +12,7 @@
  * `check` proves the lanes are disjoint and together cover every test file.
  */
 import { Glob } from 'bun';
+import { existsSync } from 'node:fs';
 
 const INTEGRATION_PATH_PATTERNS: RegExp[] = [
   /\.browser\.test\.ts$/,
@@ -98,9 +99,48 @@ export async function runTestFilesInBatches(batches: string[][], runBatch: (batc
   return firstFailingExitCode;
 }
 
+/** The My Work viewer is its own npm project: immer, lucide-react and cn are declared only in its package.json. */
+export const MY_WORK_APP_DIR = 'src/ui/my-work';
+export const MY_WORK_INSTALL_COMMAND = ['npm', 'ci', '--prefix', MY_WORK_APP_DIR, '--no-audit', '--no-fund'];
+
+/** Whether the lane runs My Work tests while that app's dependencies are not installed. */
+export function myWorkInstallNeeded(files: string[], myWorkNodeModulesExists: boolean): boolean {
+  return !myWorkNodeModulesExists && files.some(path => path.startsWith(`${MY_WORK_APP_DIR}/`));
+}
+
+/**
+ * Installs the My Work app's locked dependencies when the lane needs them and
+ * they are missing, so a fresh checkout is green with no manual step. `npm ci`
+ * installs exactly what package-lock.json records and never rewrites it.
+ * Returns 0 when the lane may run, else the exit code to stop with.
+ */
+export async function ensureMyWorkDependencies(
+  files: string[],
+  environment: { myWorkNodeModulesExists: boolean; install: (command: string[]) => Promise<number> },
+): Promise<number> {
+  if (!myWorkInstallNeeded(files, environment.myWorkNodeModulesExists)) return 0;
+  const command = MY_WORK_INSTALL_COMMAND.join(' ');
+  console.log(`[test-lanes] ${MY_WORK_APP_DIR}/node_modules is missing; running: ${command}`);
+  let exitCode: number;
+  try {
+    exitCode = await environment.install(MY_WORK_INSTALL_COMMAND);
+  } catch (error) {
+    console.error(`[test-lanes] could not run \`${command}\`: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  if (exitCode !== 0) console.error(`[test-lanes] \`${command}\` failed (exit ${exitCode}); the My Work tests cannot run without it`);
+  return exitCode;
+}
+
 async function runLane(lane: 'fast' | 'integration', extraArgs: string[]): Promise<number> {
   // `./` makes bun treat each entry as an exact path, not a substring filter.
-  const files = filesForLane(lane).map(path => `./${path}`);
+  const laneFiles = filesForLane(lane);
+  const installExitCode = await ensureMyWorkDependencies(laneFiles, {
+    myWorkNodeModulesExists: existsSync(`${MY_WORK_APP_DIR}/node_modules`),
+    install: async command => await Bun.spawn(command, { stdio: ['inherit', 'inherit', 'inherit'] }).exited,
+  });
+  if (installExitCode !== 0) return installExitCode;
+  const files = laneFiles.map(path => `./${path}`);
   const commandPrefix = [process.execPath, 'test', ...extraArgs];
   const batches = splitTestFilesIntoCommandLineBatches(commandPrefix, files);
   console.log(`[test-lanes] ${lane}: ${files.length} files in ${batches.length} bun test run(s)`);

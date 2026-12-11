@@ -76,10 +76,29 @@ describe('SSE transport failure isolation', () => {
       if (!address || typeof address === 'string') throw new Error('Missing owned listener');
       const result = await fetch(`http://127.0.0.1:${address.port}/owned-events`);
       reader = result.body!.getReader();
-      expect(new TextDecoder().decode((await reader.read()).value)).toContain('connected');
+      // The connected frame may arrive split across body chunks under load;
+      // read to its terminator so the next read only sees the stream closing.
+      const decoder = new TextDecoder();
+      let received = '';
+      while (!received.includes('\n\n')) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        received += decoder.decode(chunk.value, { stream: true });
+      }
+      expect(received).toContain('connected');
+      expect(received.endsWith('\n\n')).toBe(true);
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
-        const closed = reader.read().then(value => value.done, () => true);
+        // Destroying the response can first surface a bare chunked-encoding
+        // "\r\n" before the stream ends (or errors); that is transport framing,
+        // not an event. Keep reading until the stream ends, failing on any event.
+        const closed = (async () => {
+          for (;;) {
+            const next = await reader!.read().catch(() => ({ done: true as const, value: undefined }));
+            if (next.done) return true;
+            if (decoder.decode(next.value, { stream: true }).trim() !== '') return false;
+          }
+        })();
         stream!.emit('error', new Error('owned response failure on a live connection'));
         expect(await Promise.race([closed, new Promise<boolean>((_, reject) => {
           timeout = setTimeout(() => reject(new Error('Failed SSE stream stayed open')), 2000);

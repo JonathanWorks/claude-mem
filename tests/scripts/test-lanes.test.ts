@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  MY_WORK_INSTALL_COMMAND,
   WINDOWS_COMMAND_LINE_CHARACTER_LIMIT,
   commandLineLength,
+  ensureMyWorkDependencies,
   filesForLane,
+  myWorkInstallNeeded,
   runTestFilesInBatches,
   splitTestFilesIntoCommandLineBatches,
 } from '../../scripts/test-lanes';
@@ -55,5 +58,50 @@ describe('test-lanes command-line batching', () => {
 
   it('passes when every batch passes', async () => {
     expect(await runTestFilesInBatches([['./a'], ['./b']], async () => 0)).toBe(0);
+  });
+});
+
+describe('test-lanes My Work dependency preflight', () => {
+  const myWorkFile = 'src/ui/my-work/src/store/store.test.ts';
+  const rootFile = 'tests/scripts/test-lanes.test.ts';
+
+  it('needs an install only when the lane has My Work files and node_modules is missing', () => {
+    expect(myWorkInstallNeeded([rootFile, myWorkFile], false)).toBe(true);
+    expect(myWorkInstallNeeded([rootFile, myWorkFile], true)).toBe(false);
+    expect(myWorkInstallNeeded([rootFile], false)).toBe(false);
+  });
+
+  it('the real fast lane has My Work files and the integration lane has none', () => {
+    expect(myWorkInstallNeeded(filesForLane('fast'), false)).toBe(true);
+    expect(myWorkInstallNeeded(filesForLane('integration'), false)).toBe(false);
+  });
+
+  it('runs the locked install exactly once when the dependencies are missing', async () => {
+    const installs: string[][] = [];
+    const exitCode = await ensureMyWorkDependencies([myWorkFile], {
+      myWorkNodeModulesExists: false,
+      install: async command => { installs.push(command); return 0; },
+    });
+    expect(exitCode).toBe(0);
+    expect(installs).toEqual([MY_WORK_INSTALL_COMMAND]);
+    expect(MY_WORK_INSTALL_COMMAND.slice(0, 2)).toEqual(['npm', 'ci']);
+  });
+
+  it('does not install when node_modules exists or the lane has no My Work files', async () => {
+    const install = async () => { throw new Error('install must not run'); };
+    expect(await ensureMyWorkDependencies([myWorkFile], { myWorkNodeModulesExists: true, install })).toBe(0);
+    expect(await ensureMyWorkDependencies([rootFile], { myWorkNodeModulesExists: false, install })).toBe(0);
+  });
+
+  it('stops the lane with the install exit code when the install fails', async () => {
+    expect(await ensureMyWorkDependencies([myWorkFile], { myWorkNodeModulesExists: false, install: async () => 7 })).toBe(7);
+  });
+
+  it('stops the lane when the install command cannot be started', async () => {
+    const exitCode = await ensureMyWorkDependencies([myWorkFile], {
+      myWorkNodeModulesExists: false,
+      install: async () => { throw new Error('npm: not found'); },
+    });
+    expect(exitCode).toBe(1);
   });
 });
