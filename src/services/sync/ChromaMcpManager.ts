@@ -42,6 +42,63 @@ const execFileAsync = promisify(execFile);
 
 const CHROMA_MCP_CLIENT_NAME = 'claude-mem-chroma';
 const CHROMA_MCP_CLIENT_VERSION = '1.0.0';
+
+/** chroma-mcp flags whose value is a credential and must never reach a log line. */
+const CHROMA_SECRET_FLAGS: ReadonlySet<string> = new Set(['--api-key']);
+
+/**
+ * Copy of the chroma-mcp argv for logging, with each secret flag's value replaced by `***`,
+ * in both the `--flag value` and `--flag=value` forms. The real argv (with the key) still goes
+ * to the child process; only the log copy is redacted.
+ */
+export function redactChromaArgs(args: ReadonlyArray<string>): string[] {
+  return args.map((arg, i) => {
+    if (i > 0 && CHROMA_SECRET_FLAGS.has(args[i - 1])) return '***';
+    const eq = arg.indexOf('=');
+    if (eq > 0 && CHROMA_SECRET_FLAGS.has(arg.slice(0, eq))) return `${arg.slice(0, eq)}=***`;
+    return arg;
+  });
+}
+
+/** The secret values carried in a chroma-mcp argv, in either flag form. */
+function chromaSecretValues(args: ReadonlyArray<string>): string[] {
+  const values: string[] = [];
+  args.forEach((arg, i) => {
+    if (i > 0 && CHROMA_SECRET_FLAGS.has(args[i - 1])) values.push(arg);
+    const eq = arg.indexOf('=');
+    if (eq > 0 && CHROMA_SECRET_FLAGS.has(arg.slice(0, eq))) values.push(arg.slice(eq + 1));
+  });
+  const literal = values.filter(v => v.length > 0);
+  // The same key as a child might echo it: JSON/Python-repr escaped and URL-encoded.
+  const escaped = literal.flatMap(v => [JSON.stringify(v).slice(1, -1), encodeURIComponent(v)]);
+  return [...new Set([...literal, ...escaped])].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Child output with every secret value from its argv replaced by `***`, so a chroma-mcp stderr
+ * tail that echoes its own arguments (an argparse usage error does) cannot put the key in a log.
+ */
+export function redactChromaSecrets(text: string, args: ReadonlyArray<string>): string {
+  return chromaSecretValues(args).reduce((out, secret) => out.split(secret).join('***'), text);
+}
+
+/** Shortest trailing run treated as a cut-off secret; shorter matches are too common to mask. */
+const CHROMA_SECRET_PREFIX_MIN = 4;
+
+/**
+ * redactChromaSecrets for a finished capture: also masks a trailing run that is the start of a
+ * secret, which a child that died mid-write leaves behind and no later chunk will complete. Only
+ * for reading a tail; mid-stream it would hide a prefix the next chunk is about to complete.
+ */
+export function redactChromaSecretsFinal(text: string, args: ReadonlyArray<string>): string {
+  const redacted = redactChromaSecrets(text, args);
+  for (const secret of chromaSecretValues(args)) {
+    for (let k = secret.length - 1; k >= CHROMA_SECRET_PREFIX_MIN; k--) {
+      if (redacted.endsWith(secret.slice(0, k))) return `${redacted.slice(0, -k)}***`;
+    }
+  }
+  return redacted;
+}
 const MCP_CONNECTION_TIMEOUT_MS = 30_000;
 const DEFAULT_CHROMA_PREWARM_TIMEOUT_MS = 120_000;
 const CHROMA_PREWARM_TIMEOUT_SETTING = 'CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS';
@@ -439,7 +496,7 @@ export class ChromaMcpManager {
 
     logger.info('CHROMA_MCP', 'Connecting to chroma-mcp via MCP stdio', {
       command: venv.entry,
-      args: commandArgs.join(' ')
+      args: redactChromaArgs(commandArgs).join(' ')
     });
 
     let writerLock: ChromaWriterLockHandle | null = null;
@@ -492,7 +549,11 @@ export class ChromaMcpManager {
       throw error;
     }
     const ownTransport = this.transport;
-    const transportStderrTail = ChromaMcpManager.captureOutputTail(this.transport.stderr);
+    const capturedStderrTail = ChromaMcpManager.captureOutputTail(
+      this.transport.stderr,
+      text => redactChromaSecrets(text, commandArgs),
+    );
+    const transportStderrTail = (): string => redactChromaSecretsFinal(capturedStderrTail(), commandArgs);
 
     let mcpConnectionPromise: Promise<void>;
     try {
@@ -1098,6 +1159,7 @@ export class ChromaMcpManager {
 
   private static captureOutputTail(
     stream: { on(event: 'data', listener: (chunk: Buffer | string | Uint8Array) => void): unknown } | null | undefined,
+    redact: (text: string) => string = text => text,
   ): () => string {
     let tail = '';
     stream?.on('data', (chunk: Buffer | string | Uint8Array) => {
@@ -1106,7 +1168,9 @@ export class ChromaMcpManager {
         : chunk instanceof Uint8Array
           ? Buffer.from(chunk).toString()
           : String(chunk);
-      tail = (tail + text).slice(-CHROMA_OUTPUT_TAIL_MAX_CHARS);
+      // Redact before capping: the cap then always cuts already-redacted text, so a secret
+      // that straddles the cut can never leave a fragment behind.
+      tail = redact(tail + text).slice(-CHROMA_OUTPUT_TAIL_MAX_CHARS);
     });
     return () => tail.trim();
   }
