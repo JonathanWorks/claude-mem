@@ -14,22 +14,15 @@ fast-tests = "scripts/wt-gate-fast-tests.sh"
 # branch in this fork is upstream's `main`, so {{ default_branch }} would open
 # PRs against the wrong base. `gh` is pinned to the fork with -R for the same
 # reason (the upstream remote is a different repository).
+# Fails closed (brw-1e19bg): a push or gh error aborts the removal, the merge is
+# bound to the local HEAD sha, and the hook exits 0 without a PR when the work
+# is already in origin/pwm (worktrunk core merged it). Bypass: wt remove --no-hooks.
+# The script path is {{ repo_path }} (the main checkout, from worktrunk's hook
+# context), not a relative path: wt runs pre-remove with cwd = the worktree being
+# removed, and an older branch there has no scripts/wt-publish-pr.sh, or carries
+# its own edited copy. The expansion is still one token (a path with no spaces).
 [pre-remove]
-push-and-pr = """
-git push -u origin {{ branch }} 2>/dev/null || true
-EXISTING=$(gh pr list -R JonathanWorks/claude-mem --head {{ branch }} --base pwm --state open --json number --jq '.[0].number' 2>/dev/null)
-if [ -n "$EXISTING" ]; then
-    gh pr merge "$EXISTING" -R JonathanWorks/claude-mem --merge --delete-branch 2>/dev/null || true
-else
-    PR_URL=$(gh pr create -R JonathanWorks/claude-mem --base pwm --head {{ branch }} \
-        --title "$(git log --format='%s' -1 {{ branch }})" \
-        --body "Merged locally via worktrunk with pre-merge gates." 2>/dev/null)
-    if [ -n "$PR_URL" ]; then
-        PR_NUM=$(echo "$PR_URL" | grep -o '[0-9]*$')
-        gh pr merge "$PR_NUM" -R JonathanWorks/claude-mem --merge --delete-branch 2>/dev/null || true
-    fi
-fi
-"""
+push-and-pr = "{{ repo_path }}/scripts/wt-publish-pr.sh"
 
 [post-merge]
 sync = """
