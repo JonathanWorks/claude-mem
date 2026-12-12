@@ -342,6 +342,7 @@ var init_paths = __esm({
       pendingRestore: () => join4(DATA_DIR, "backups", "restore-pending.json"),
       lastRestore: () => join4(DATA_DIR, "backups", "last-restore.json"),
       chroma: () => join4(DATA_DIR, "chroma"),
+      chromaMcpVenvs: () => join4(DATA_DIR, "chroma-mcp"),
       combinedCerts: () => join4(DATA_DIR, "combined_certs.pem"),
       transcriptsConfig: () => join4(DATA_DIR, "transcript-watch.json"),
       transcriptsState: () => join4(DATA_DIR, "transcript-watch-state.json"),
