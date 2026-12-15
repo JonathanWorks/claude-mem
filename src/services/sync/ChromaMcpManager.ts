@@ -35,6 +35,8 @@ import {
   ensureChromaMcpVenv,
   gcChromaMcpVenvs,
   invalidateChromaMcpVenv,
+  classifyChromaMcpPrewarmFailure,
+  type ChromaMcpPrewarmFailureKind,
   type ChromaMcpVenv,
 } from './chroma-mcp-venv.js';
 
@@ -114,6 +116,12 @@ const CHROMA_PREWARM_REAP_TIMEOUT_MS = 1_000;
 // provisioning; the only limiter before was a flat backoff gate that never
 // grew. A single success resets the count and closes the breaker.
 const CHROMA_PREWARM_MAX_CONSECUTIVE_FAILURES = 5;
+// A `suspect` prewarm failure (SIGKILL, SIGTERM, a timeout, an errno or signal no list names) keeps
+// a healthy venv, because one OOM kill must not cost a ~400 MB rebuild. This many CONSECUTIVE
+// suspect failures on the same venv invalidate it, so a native lib that macOS code signing kills
+// on every launch cannot keep the venv forever. Kept below the breaker's pause so the rebuild
+// happens before the cooldown. Resets on prewarm success, on any invalidation, and on a new venv.
+const CHROMA_PREWARM_VENV_SUSPECT_FAILURES = 3;
 // While the breaker is open, allow one half-open probe after a cooldown so a
 // host that becomes healthy (disk freed, uv installed, dep resolvable) recovers
 // without a worker restart. The cooldown grows exponentially with each failed
@@ -217,13 +225,13 @@ export interface ChromaCrashState {
 // version specs as redirection and die in ~10ms; a shell-less spawn passes arguments literally.
 
 /**
- * The venv's entry point failed its prewarm. `venvIsBroken` is true only for a real non-zero exit
- * code from a process that ran: that is evidence the venv itself is damaged. A spawn error
- * (EMFILE, EAGAIN, ENOMEM) or a signal death (OOM kill, jetsam) says nothing about the venv, and
- * invalidating it would force a ~400 MB network rebuild over a transient fault.
+ * The venv's entry point failed its prewarm. `failureKind` says what that implies for the venv
+ * (see classifyChromaMcpPrewarmFailure): `broken` invalidates it now, `suspect` counts toward
+ * CHROMA_PREWARM_VENV_SUSPECT_FAILURES consecutive strikes, `host-transient` (EMFILE, EAGAIN,
+ * ENOMEM) never touches it, because invalidating would force a ~400 MB rebuild over a host fault.
  */
 class ChromaMcpPrewarmExitError extends Error {
-  constructor(message: string, readonly venvIsBroken: boolean = false) {
+  constructor(message: string, readonly failureKind: ChromaMcpPrewarmFailureKind) {
     super(message);
     this.name = 'ChromaMcpPrewarmExitError';
   }
@@ -339,6 +347,8 @@ export class ChromaMcpManager {
   private activePrewarmTracked: TrackedChild | null = null;
   /** Consecutive prewarm failures; trips the circuit breaker, reset on success. */
   private consecutivePrewarmFailures: number = 0;
+  /** Consecutive `suspect` prewarm failures on one venv root; see CHROMA_PREWARM_VENV_SUSPECT_FAILURES. */
+  private prewarmVenvStreak: { root: string; count: number } | null = null;
   /** When the breaker last opened; gates the half-open recovery probe. */
   private prewarmBreakerOpenedAt: number = 0;
   /** Monotonic prewarm-attempt counter, so the retry cap is observable in logs. */
@@ -1392,6 +1402,7 @@ export class ChromaMcpManager {
       await help.done;
       this.assertConnectionNotCancelled(connectionGeneration);
       this.consecutivePrewarmFailures = 0;
+      this.prewarmVenvStreak = null;
       logger.debug('CHROMA_MCP', 'chroma-mcp prewarm completed');
       if (!this.sweptUvBuildsScratchAfterSuccess) {
         // A host that recovered still carries every uv scratch dir its failed
@@ -1431,6 +1442,7 @@ export class ChromaMcpManager {
       const stderr = help?.stderrTail() ?? '';
       logger.warn('CHROMA_MCP', 'chroma-mcp prewarm failed', {
         stage: error instanceof ChromaMcpVenvError ? error.stage : 'prewarm',
+        ...(error instanceof ChromaMcpPrewarmExitError ? { failureKind: error.failureKind } : {}),
         ...(venv ? { entry: venv.entry } : {}),
         timeoutMs,
         attempt: this.prewarmAttempts,
@@ -1443,13 +1455,9 @@ export class ChromaMcpManager {
 
       if (help) {
         await this.killPrewarmChild(help);
-        // The venv carried a valid marker yet its entry point exited non-zero (a
-        // removed interpreter that still resolves, damaged site-packages).
-        // Take it out of service so the next attempt rebuilds it; the breaker
-        // bounds how often that happens. A spawn error or signal death keeps the
-        // marker and counts toward the breaker only.
-        if (venv && error instanceof ChromaMcpPrewarmExitError && error.venvIsBroken) {
-          invalidateChromaMcpVenv(venv);
+        // A synchronous throw from spawn() leaves `help` null: no invalidation, breaker only.
+        if (venv && error instanceof ChromaMcpPrewarmExitError) {
+          this.applyPrewarmFailureToVenv(venv, error);
         }
       }
 
@@ -1501,6 +1509,36 @@ export class ChromaMcpManager {
     });
   }
 
+  /**
+   * Decide what a failed prewarm means for its venv. `broken` invalidates now; `suspect` keeps the
+   * venv and adds a strike, invalidating at CHROMA_PREWARM_VENV_SUSPECT_FAILURES consecutive
+   * strikes on the same venv; `host-transient` leaves the venv and the streak alone. Invalidation
+   * is best-effort, so the streak is cleared even if the rename failed and the next strikes retry.
+   */
+  private applyPrewarmFailureToVenv(venv: ChromaMcpVenv, error: ChromaMcpPrewarmExitError): void {
+    if (error.failureKind === 'host-transient') {
+      return;
+    }
+    if (error.failureKind === 'broken') {
+      this.prewarmVenvStreak = null;
+      invalidateChromaMcpVenv(venv);
+      return;
+    }
+    const previous = this.prewarmVenvStreak;
+    const count = previous && previous.root === venv.root ? previous.count + 1 : 1;
+    if (count < CHROMA_PREWARM_VENV_SUSPECT_FAILURES) {
+      this.prewarmVenvStreak = { root: venv.root, count };
+      return;
+    }
+    logger.warn('CHROMA_MCP', 'invalidating chroma-mcp venv after repeated prewarm failures', {
+      root: venv.root,
+      count,
+      failureKind: error.failureKind,
+    });
+    this.prewarmVenvStreak = null;
+    invalidateChromaMcpVenv(venv);
+  }
+
   /** Spawn `<entry> --help`, which imports chromadb and so proves the venv launches. */
   private spawnPrewarmHelp(
     entry: string,
@@ -1529,7 +1567,10 @@ export class ChromaMcpManager {
           reject(new ChromaMcpConnectionCancelledError());
           return;
         }
-        reject(new ChromaMcpPrewarmExitError(`chroma-mcp prewarm failed to start: ${error.message}`));
+        reject(new ChromaMcpPrewarmExitError(
+          `chroma-mcp prewarm failed to start: ${error.message}`,
+          classifyChromaMcpPrewarmFailure({ spawnErrorCode: (error as NodeJS.ErrnoException).code }),
+        ));
       });
       child.once('close', (code: number | null, signal: NodeJS.Signals | null) => {
         if (this.connectionGeneration !== connectionGeneration) {
@@ -1540,16 +1581,19 @@ export class ChromaMcpManager {
           resolve();
           return;
         }
-        const venvIsBroken = typeof code === 'number' && code !== 0;
+        // Bun reports an absent signal as undefined, Node as null.
         reject(new ChromaMcpPrewarmExitError(
           `chroma-mcp prewarm exited with code ${code ?? 'null'}${signal ? ` signal ${signal}` : ''}`,
-          venvIsBroken,
+          classifyChromaMcpPrewarmFailure({ exitCode: code ?? null, signal: signal ?? null }),
         ));
       });
     });
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutId = setTimeout(
-        () => reject(new Error(`chroma-mcp prewarm timed out after ${timeoutMs}ms`)),
+        () => reject(new ChromaMcpPrewarmExitError(
+          `chroma-mcp prewarm timed out after ${timeoutMs}ms`,
+          classifyChromaMcpPrewarmFailure({ timedOut: true }),
+        )),
         timeoutMs
       );
     });

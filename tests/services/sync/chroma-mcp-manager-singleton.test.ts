@@ -248,7 +248,12 @@ const prewarmSpawnCalls: Array<{
   child: FakeChildProcess;
   env?: Record<string, string>;
 }> = [];
-let prewarmSpawnBehavior: 'success' | 'timeout' | 'failure' | 'pending' | 'spawn-error' | 'signal-kill' = 'success';
+let prewarmSpawnBehavior:
+  | 'success' | 'timeout' | 'failure' | 'pending' | 'spawn-error' | 'signal-kill'
+  | 'spawn-errno' | 'signal' | 'exec-check' = 'success';
+/** The errno 'spawn-errno' raises, and the signal 'signal' kills the child with (brw-86h693). */
+let prewarmSpawnErrno = 'EAGAIN';
+let prewarmSignal: NodeJS.Signals = 'SIGKILL';
 let prewarmStdout = '';
 let prewarmStderr = '';
 let releasePendingPrewarm: (() => void) | null = null;
@@ -322,6 +327,20 @@ mock.module('child_process', () => {
           child.finish(null, 'SIGKILL');
         } else if (prewarmSpawnBehavior === 'spawn-error') {
           child.emit('error', Object.assign(new Error('spawn EAGAIN'), { code: 'EAGAIN' }));
+        } else if (prewarmSpawnBehavior === 'spawn-errno') {
+          child.emit('error', Object.assign(new Error(`spawn ${prewarmSpawnErrno}`), { code: prewarmSpawnErrno }));
+          // Bun and Node follow a failed spawn with 'close' and a negative errno.
+          child.finish(-13);
+        } else if (prewarmSpawnBehavior === 'signal') {
+          child.finish(null, prewarmSignal);
+        } else if (prewarmSpawnBehavior === 'exec-check') {
+          // The real OS refuses to spawn a file without an exec bit: EACCES, then 'close' -13.
+          if ((fs.statSync(command).mode & 0o111) === 0) {
+            child.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+            child.finish(-13);
+          } else {
+            child.finish(0);
+          }
         } else if (prewarmSpawnBehavior === 'pending') {
           releasePendingPrewarm = () => child.finish(0);
         }
@@ -449,6 +468,8 @@ function resetState(): void {
   callSequence = 0;
   nextFakePid = 100_000;
   prewarmSpawnBehavior = 'success';
+  prewarmSpawnErrno = 'EAGAIN';
+  prewarmSignal = 'SIGKILL';
   prewarmStdout = '';
   prewarmStderr = '';
   releasePendingPrewarm = null;
@@ -2165,6 +2186,224 @@ describe('ChromaMcpManager venv provisioning (brw-9gqf2c)', () => {
     await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('prewarm timed out');
 
     expect(existsSync(path.join(venv.root, '.claude-mem-venv.json'))).toBe(true);
+  });
+
+  describe('prewarm failure classification (brw-86h693)', () => {
+    const markerPath = (venv: ChromaMcpVenv) => path.join(venv.root, '.claude-mem-venv.json');
+    const invalidMarkers = (venv: ChromaMcpVenv) =>
+      fs.readdirSync(venv.root).filter(name => name.startsWith('.claude-mem-venv.json.invalid-'));
+
+    /** One failed prewarm attempt with the connection backoff cleared. */
+    async function attemptPrewarm(mgr: ChromaMcpManager): Promise<void> {
+      (mgr as unknown as { lastConnectionFailureTimestamp: number }).lastConnectionFailureTimestamp = 0;
+      await expect(mgr.callTool('chroma_list_collections', { limit: 1 }))
+        .rejects.toBeInstanceOf(ChromaUnavailableError);
+    }
+
+    async function attemptPrewarmTimes(mgr: ChromaMcpManager, times: number): Promise<void> {
+      for (let attempt = 0; attempt < times; attempt += 1) {
+        await attemptPrewarm(mgr);
+      }
+    }
+
+    it('rebuilds a venv whose entry point lost its exec bit on the next attempt', async () => {
+      if (process.platform === 'win32') return; // chmod does not clear the exec bit on Windows
+      let rebuilds = 0;
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      writeFileSync(venv.entry, '', { mode: 0o644 });
+      provisionBehavior = async () => {
+        if (existsSync(markerPath(venv))) return venv;
+        rebuilds += 1;
+        writeFileSync(markerPath(venv), '{}');
+        fs.chmodSync(venv.entry, 0o755);
+        return venv;
+      };
+      prewarmSpawnBehavior = 'exec-check';
+      const mgr = ChromaMcpManager.getInstance();
+
+      await expect(mgr.callTool('chroma_list_collections', { limit: 1 })).rejects.toThrow('failed to start');
+      expect(existsSync(markerPath(venv))).toBe(false);
+      expect(invalidMarkers(venv).length).toBe(1);
+      expect(rebuilds).toBe(0);
+
+      (mgr as unknown as { lastConnectionFailureTimestamp: number }).lastConnectionFailureTimestamp = 0;
+      await mgr.callTool('chroma_list_collections', { limit: 1 });
+
+      expect(rebuilds).toBe(1);
+      expect(existsSync(markerPath(venv))).toBe(true);
+      expect(mgr.getCrashState().prewarm.consecutiveFailures).toBe(0);
+    });
+
+    it.each(['ENOEXEC', 'ENOENT'])('invalidates after one %s spawn error, classified by errno not close code', async code => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => venv;
+      prewarmSpawnBehavior = 'spawn-errno';
+      prewarmSpawnErrno = code;
+      const mgr = ChromaMcpManager.getInstance();
+
+      await attemptPrewarm(mgr);
+
+      expect(existsSync(markerPath(venv))).toBe(false);
+      expect(logEntries.find(entry => entry.message === 'chroma-mcp prewarm failed')?.meta)
+        .toMatchObject({ failureKind: 'broken' });
+    });
+
+    it.each(['SIGSEGV', 'SIGBUS', 'SIGILL', 'SIGABRT'] as const)('invalidates after one %s crash', async signal => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => venv;
+      prewarmSpawnBehavior = 'signal';
+      prewarmSignal = signal;
+      const mgr = ChromaMcpManager.getInstance();
+
+      await attemptPrewarm(mgr);
+
+      expect(existsSync(markerPath(venv))).toBe(false);
+      expect(invalidMarkers(venv).length).toBe(1);
+    });
+
+    it('keeps the marker after one SIGTERM', async () => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => venv;
+      prewarmSpawnBehavior = 'signal';
+      prewarmSignal = 'SIGTERM';
+      const mgr = ChromaMcpManager.getInstance();
+
+      await attemptPrewarm(mgr);
+
+      expect(existsSync(markerPath(venv))).toBe(true);
+    });
+
+    it.each(['ENFILE', 'EMFILE', 'ENOMEM'])('keeps the marker after one %s spawn error', async code => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => venv;
+      prewarmSpawnBehavior = 'spawn-errno';
+      prewarmSpawnErrno = code;
+      const mgr = ChromaMcpManager.getInstance();
+
+      await attemptPrewarm(mgr);
+
+      expect(existsSync(markerPath(venv))).toBe(true);
+      expect(logEntries.find(entry => entry.message === 'chroma-mcp prewarm failed')?.meta)
+        .toMatchObject({ failureKind: 'host-transient' });
+    });
+
+    it('never invalidates over repeated EAGAIN until the breaker pauses', async () => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => venv;
+      prewarmSpawnBehavior = 'spawn-errno';
+      prewarmSpawnErrno = 'EAGAIN';
+      const mgr = ChromaMcpManager.getInstance();
+
+      await attemptPrewarmTimes(mgr, 5);
+
+      expect(mgr.getCrashState().prewarm).toEqual({ consecutiveFailures: 5, state: 'paused' });
+      expect(existsSync(markerPath(venv))).toBe(true);
+    });
+
+    it('invalidates a venv SIGKILLed on every attempt on the third strike, then rebuilds with a fresh count', async () => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => {
+        if (!existsSync(markerPath(venv))) writeFileSync(markerPath(venv), '{}');
+        return venv;
+      };
+      prewarmSpawnBehavior = 'signal-kill';
+      const mgr = ChromaMcpManager.getInstance();
+
+      await attemptPrewarmTimes(mgr, 2);
+      expect(existsSync(markerPath(venv))).toBe(true);
+      await attemptPrewarm(mgr);
+      expect(existsSync(markerPath(venv))).toBe(false);
+      expect(mgr.getCrashState().prewarm).toEqual({ consecutiveFailures: 3, state: 'ok' });
+      expect(logEntries.some(entry => entry.message === 'invalidating chroma-mcp venv after repeated prewarm failures'))
+        .toBe(true);
+
+      // The rebuilt venv starts a new streak: two more kills keep it.
+      await attemptPrewarmTimes(mgr, 2);
+      expect(existsSync(markerPath(venv))).toBe(true);
+    });
+
+    it.each([
+      ['an unlisted errno (EPERM)', 'spawn-errno', 'EPERM', 'SIGKILL'],
+      ['an unlisted signal (SIGXCPU)', 'signal', 'EAGAIN', 'SIGXCPU'],
+    ] as const)('invalidates on the third consecutive failure for %s, never keeping the venv forever', async (
+      _name, behavior, errno, signal,
+    ) => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => venv;
+      prewarmSpawnBehavior = behavior;
+      prewarmSpawnErrno = errno;
+      prewarmSignal = signal;
+      const mgr = ChromaMcpManager.getInstance();
+
+      await attemptPrewarmTimes(mgr, 2);
+      expect(existsSync(markerPath(venv))).toBe(true);
+      await attemptPrewarm(mgr);
+      expect(existsSync(markerPath(venv))).toBe(false);
+    });
+
+    it('invalidates after three consecutive prewarm timeouts', async () => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => venv;
+      process.env.CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS = '5';
+      prewarmSpawnBehavior = 'timeout';
+      const mgr = ChromaMcpManager.getInstance();
+
+      await attemptPrewarmTimes(mgr, 2);
+      expect(existsSync(markerPath(venv))).toBe(true);
+      await attemptPrewarm(mgr);
+      expect(existsSync(markerPath(venv))).toBe(false);
+    });
+
+    it('does not count or reset the streak across host-transient failures', async () => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => venv;
+      const mgr = ChromaMcpManager.getInstance();
+
+      prewarmSpawnBehavior = 'signal-kill';
+      await attemptPrewarm(mgr);
+      prewarmSpawnBehavior = 'spawn-errno';
+      prewarmSpawnErrno = 'EAGAIN';
+      await attemptPrewarm(mgr);
+      prewarmSpawnBehavior = 'signal-kill';
+      await attemptPrewarm(mgr);
+      expect(existsSync(markerPath(venv))).toBe(true);
+      await attemptPrewarm(mgr);
+      expect(existsSync(markerPath(venv))).toBe(false);
+    });
+
+    it('resets the streak on a prewarm success', async () => {
+      const venv = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      provisionBehavior = async () => venv;
+      const mgr = ChromaMcpManager.getInstance();
+
+      prewarmSpawnBehavior = 'signal-kill';
+      await attemptPrewarmTimes(mgr, 2);
+      prewarmSpawnBehavior = 'success';
+      (mgr as unknown as { lastConnectionFailureTimestamp: number }).lastConnectionFailureTimestamp = 0;
+      await mgr.callTool('chroma_list_collections', { limit: 1 });
+      await mgr.stop();
+
+      prewarmSpawnBehavior = 'signal-kill';
+      await attemptPrewarmTimes(mgr, 2);
+
+      expect(existsSync(markerPath(venv))).toBe(true);
+    });
+
+    it('starts a new streak when the provisioner returns a different venv', async () => {
+      const venvA = realVenvOnDisk('aaaaaaaaaaaaaaaa');
+      const venvB = realVenvOnDisk('bbbbbbbbbbbbbbbb');
+      let current = venvA;
+      provisionBehavior = async () => current;
+      prewarmSpawnBehavior = 'signal-kill';
+      const mgr = ChromaMcpManager.getInstance();
+
+      await attemptPrewarmTimes(mgr, 2);
+      current = venvB;
+      await attemptPrewarm(mgr);
+
+      expect(existsSync(markerPath(venvA))).toBe(true);
+      expect(existsSync(markerPath(venvB))).toBe(true);
+    });
   });
 
   it('removes the other venv dirs once connected, but never the one it runs', async () => {

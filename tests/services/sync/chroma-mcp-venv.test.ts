@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   ChromaMcpVenvCancelledError,
   ChromaMcpVenvError,
+  classifyChromaMcpPrewarmFailure,
   chromaMcpLockHash,
   chromaMcpVenvLayout,
   ensureChromaMcpVenv,
@@ -401,5 +402,41 @@ describe('gcChromaMcpVenvs', () => {
 
   it('returns 0 for a missing base dir', async () => {
     expect(await gcChromaMcpVenvs(path.join(baseDir, 'nope'), HASH)).toBe(0);
+  });
+});
+
+describe('classifyChromaMcpPrewarmFailure', () => {
+  it.each([
+    ['EACCES', 'broken'], ['ENOEXEC', 'broken'], ['ENOENT', 'broken'],
+    ['EAGAIN', 'host-transient'], ['EMFILE', 'host-transient'],
+    ['ENFILE', 'host-transient'], ['ENOMEM', 'host-transient'],
+    ['EPERM', 'suspect'], ['EIO', 'suspect'],
+  ] as const)('spawn errno %s is %s', (spawnErrorCode, kind) => {
+    expect(classifyChromaMcpPrewarmFailure({ spawnErrorCode })).toBe(kind);
+  });
+
+  it.each([
+    ['SIGSEGV', 'broken'], ['SIGBUS', 'broken'], ['SIGILL', 'broken'], ['SIGABRT', 'broken'],
+    ['SIGKILL', 'suspect'], ['SIGTERM', 'suspect'], ['SIGXCPU', 'suspect'], ['SIGUSR1', 'suspect'],
+  ] as const)('signal %s is %s', (signal, kind) => {
+    expect(classifyChromaMcpPrewarmFailure({ exitCode: null, signal })).toBe(kind);
+  });
+
+  it('treats a non-zero numeric exit code as broken', () => {
+    expect(classifyChromaMcpPrewarmFailure({ exitCode: 1, signal: null })).toBe('broken');
+  });
+
+  it('treats no exit code and no signal as suspect', () => {
+    expect(classifyChromaMcpPrewarmFailure({ exitCode: null, signal: null })).toBe('suspect');
+    expect(classifyChromaMcpPrewarmFailure({})).toBe('suspect');
+  });
+
+  it('treats a timeout as suspect', () => {
+    expect(classifyChromaMcpPrewarmFailure({ timedOut: true })).toBe('suspect');
+  });
+
+  it('lets the spawn errno win over the negative close code that follows it', () => {
+    expect(classifyChromaMcpPrewarmFailure({ spawnErrorCode: 'EAGAIN', exitCode: -13 })).toBe('host-transient');
+    expect(classifyChromaMcpPrewarmFailure({ spawnErrorCode: 'EACCES', exitCode: -13 })).toBe('broken');
   });
 });
