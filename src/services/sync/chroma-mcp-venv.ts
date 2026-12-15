@@ -192,6 +192,77 @@ export function invalidateChromaMcpVenv(venv: ChromaMcpVenv): void {
   }
 }
 
+/**
+ * What a failed prewarm says about the venv:
+ * - `broken`: the venv itself is damaged; invalidate it now so the next attempt rebuilds.
+ * - `host-transient`: the host ran out of a resource. A rebuild spawns uv and hits the same limit
+ *   (and costs ~400 MB), so the venv is kept and the failure never counts against it.
+ * - `suspect`: ambiguous (SIGKILL/SIGTERM from an OOM killer or macOS code signing, a timeout, any
+ *   errno or signal not named below). One suspect failure keeps a healthy venv; the manager
+ *   invalidates after several consecutive ones on the same venv.
+ *
+ * Both named sets are explicit. A code in neither set is `suspect`, never silently "fine".
+ */
+export type ChromaMcpPrewarmFailureKind = 'broken' | 'host-transient' | 'suspect';
+
+/** Spawn errnos that mean the entry point cannot run: lost exec bit, bad interpreter, missing file. */
+export const CHROMA_PREWARM_BROKEN_SPAWN_CODES: ReadonlySet<string> = new Set([
+  'EACCES',
+  'ENOEXEC',
+  'ENOENT',
+]);
+
+/** Signals a crashing process raises itself, which point at a damaged native lib or interpreter. */
+export const CHROMA_PREWARM_BROKEN_SIGNALS: ReadonlySet<string> = new Set([
+  'SIGSEGV',
+  'SIGBUS',
+  'SIGILL',
+  'SIGABRT',
+]);
+
+/** Spawn errnos for host resource exhaustion: they say nothing about the venv. */
+export const CHROMA_PREWARM_HOST_TRANSIENT_SPAWN_CODES: ReadonlySet<string> = new Set([
+  'EAGAIN',
+  'EMFILE',
+  'ENFILE',
+  'ENOMEM',
+]);
+
+export interface ChromaMcpPrewarmFailureObservation {
+  /** `error.code` of the child's 'error' event. */
+  spawnErrorCode?: string | null;
+  /** Exit code from 'close'; Bun reports a negative errno here for a failed spawn. */
+  exitCode?: number | null;
+  signal?: string | null;
+  timedOut?: boolean;
+}
+
+/**
+ * Classify one failed prewarm. Precedence: timeout, spawn errno, non-zero numeric exit, signal.
+ * The errno wins over the exit code because Bun and Node emit 'error' (EACCES) and then 'close'
+ * with -13 for the same failure.
+ */
+export function classifyChromaMcpPrewarmFailure(
+  observation: ChromaMcpPrewarmFailureObservation,
+): ChromaMcpPrewarmFailureKind {
+  const { spawnErrorCode, exitCode, signal, timedOut } = observation;
+  if (timedOut) {
+    return 'suspect';
+  }
+  if (spawnErrorCode) {
+    if (CHROMA_PREWARM_BROKEN_SPAWN_CODES.has(spawnErrorCode)) return 'broken';
+    if (CHROMA_PREWARM_HOST_TRANSIENT_SPAWN_CODES.has(spawnErrorCode)) return 'host-transient';
+    return 'suspect';
+  }
+  if (typeof exitCode === 'number' && exitCode !== 0) {
+    return 'broken';
+  }
+  if (signal && CHROMA_PREWARM_BROKEN_SIGNALS.has(signal)) {
+    return 'broken';
+  }
+  return 'suspect';
+}
+
 /** Default runner: argv array with no shell, so paths with spaces or metacharacters pass literally. */
 export const defaultVenvCommandRunner: VenvCommandRunner = (cmd, args, options) =>
   new Promise<void>((resolve, reject) => {
